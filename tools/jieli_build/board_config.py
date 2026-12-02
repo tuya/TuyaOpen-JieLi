@@ -1472,7 +1472,11 @@ def configure_lcd_board_header(board_header: Path, facts: BoardFacts) -> None:
         '#define SDX_DEV                             "sdx"\n'
         '#define CONFIG_ROOT_PATH                    CONFIG_STORAGE_PATH"/C/"\n'
         "#define LV_DISP_UI_FB_NUM                   2\n"
-        "#define FB_LCD_BUF_NUM                      0\n\n"
+        "#define FB_LCD_BUF_NUM                      0\n"
+        "#undef TCFG_SYS_CLK\n"
+        "#define TCFG_SYS_CLK                        320000000\n"
+        "#undef TCFG_SFCTZ_CLK\n"
+        "#define TCFG_SFCTZ_CLK                      96000000\n\n"
     )
     _insert_before_final_endif(board_header, block, LCD_MARKER)
 
@@ -1551,8 +1555,10 @@ CAMERA_MARKER = "/* TuyaOpen Jieli camera configuration. */"
 
 
 def camera_path(config_values) -> Optional[str]:
-    """Return "dvp", "spi" or None from the evaluated board config."""
+    """Return "dvp", "spi", "wl83_csi2" or None from the evaluated board config."""
     values = config_values or {}
+    if str(values.get("CONFIG_ENABLE_BOARD_CAMERA_CSI2", "")).strip() in ("y", "true", "True"):
+        return "wl83_csi2"
     if str(values.get("CONFIG_JIELI_BOARD_CAMERA_GC2145", "")).strip() in ("y", "true", "True"):
         return "dvp"
     if str(values.get("CONFIG_JIELI_BOARD_CAMERA_GC0310", "")).strip() in ("y", "true", "True"):
@@ -1579,6 +1585,18 @@ def configure_camera_app_config(app_config_file: Path, path: str, config_values)
     PA2/PA3/PA4, which only the software SPI receive path handles (the
     hardware BT656 receiver is wired to PC8/PH4 on this chip).
     """
+    if path == "wl83_csi2":
+        if "TCFG_VIDEO_CLK" in app_config_file.read_text(encoding="utf-8"):
+            return
+        block = (
+            f"{CAMERA_MARKER}\n"
+            "#define CONFIG_VIDEO_ENABLE                 1\n"
+            "#define TCFG_VIDEO_CLK                      TCFG_SYS_CLK\n"
+            "#define TCFG_GPU_CLK                        TCFG_SYS_CLK\n\n"
+        )
+        _insert_before_final_endif(app_config_file, block, CAMERA_MARKER)
+        return
+
     values = config_values or {}
     default_w, default_h = (640, 480) if path == "dvp" else (320, 240)
     width = int(values.get("CONFIG_JIELI_BOARD_CAMERA_WIDTH", default_w))
@@ -1610,6 +1628,31 @@ def configure_camera_app_config(app_config_file: Path, path: str, config_values)
     _insert_before_final_endif(app_config_file, "\n".join(lines), CAMERA_MARKER)
 
 
+def configure_camera_board_header(board_header: Path, path: str) -> None:
+    """State the AC792N CSI-2 (J47) connector wiring in board_demo.h.
+
+    PE11 is shared between UART0 RX and CAM1 PWDN, so UART0 RX is parked at -1.
+    """
+    if path != "wl83_csi2":
+        return
+
+    lines = [
+        CAMERA_MARKER,
+        "#undef TCFG_UART0_RX_IO",
+        "#define TCFG_UART0_RX_IO                    -1",
+        "",
+        "#define CONFIG_VIDEO0_ENABLE                1",
+        '#define TCFG_VIDEO0_IIC_SEL                 "iic2"',
+        "#define TCFG_VIDEO0_INTERFACE               2",
+        "#define TCFG_VIDEO0_XCLK                    IO_PORTE_10",
+        "#define TCFG_VIDEO0_PWDN                    IO_PORTE_11",
+        "#define TCFG_VIDEO0_RESET                   IO_PORTE_12",
+        "#define TCFG_VIDEO0_PORTS_GROUP             'A'",
+        "",
+    ]
+    _insert_before_final_endif(board_header, "\n".join(lines), CAMERA_MARKER)
+
+
 def configure_camera_board(board_file: Path, path: str, config_values=None) -> None:
     """Register the vendor camera device(s) on the staged demo_hello board.
 
@@ -1626,7 +1669,50 @@ def configure_camera_board(board_file: Path, path: str, config_values=None) -> N
     if include_anchor not in content:
         raise BuildError(f"Jieli board file has no asm include point: {board_file}")
 
-    if path == "dvp":
+    if path == "wl83_csi2":
+        block = (
+            f"\n{CAMERA_MARKER}\n"
+            '#include "device/video/video.h"\n'
+            '#include "device/video/camera.h"\n'
+            '#include "device/video/fb.h"\n'
+            '#include "server/video_engine.h"\n'
+            "#ifdef CONFIG_VIDEO0_ENABLE\n"
+            "static const struct camera_platform_data tuya_camera0_data = {\n"
+            "    .iic_sel        = TCFG_VIDEO0_IIC_SEL,\n"
+            "    .xclk_gpio      = TCFG_VIDEO0_XCLK,\n"
+            "    .pwdn_gpio      = TCFG_VIDEO0_PWDN,\n"
+            "    .reset_gpio     = TCFG_VIDEO0_RESET,\n"
+            "    .online_detect  = NULL,\n"
+            "    .power_value    = 0,\n"
+            "    .interface      = TCFG_VIDEO0_INTERFACE,\n"
+            "    .csi2 = {\n"
+            "        .data_lane_num = 1,\n"
+            "        .clk_rmap = CSI2_X0_LANE,\n"
+            "        .clk_inv  = 0,\n"
+            "        .d0_rmap  = CSI2_X1_LANE,\n"
+            "        .d0_inv   = 0,\n"
+            "        .tval_hstt = 12,\n"
+            "        .tval_stto = 12,\n"
+            "    },\n"
+            "};\n"
+            "static const struct video_subdevice_data tuya_video0_subdev[] = {\n"
+            "    { VIDEO_TAG_CAMERA, (void *)&tuya_camera0_data },\n"
+            "};\n"
+            "static const struct video_platform_data tuya_video0_data = {\n"
+            "    .data = tuya_video0_subdev,\n"
+            "    .num  = ARRAY_SIZE(tuya_video0_subdev),\n"
+            "};\n"
+            "#endif\n"
+        )
+        device_entries = (
+            f"{CAMERA_MARKER}\n"
+            "#ifdef CONFIG_VIDEO0_ENABLE\n"
+            '    { "video0.*",    &video_dev_ops,    (void *)&tuya_video0_data },\n'
+            '    { "videoengine", &video_engine_ops, NULL },\n'
+            '    { "fb5",         &fb_dev_ops,       NULL },\n'
+            "#endif\n"
+        )
+    elif path == "dvp":
         block = (
             f"\n{CAMERA_MARKER}\n"
             '#include "video.h"\n'

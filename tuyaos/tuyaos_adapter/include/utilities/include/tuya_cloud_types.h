@@ -32,6 +32,49 @@ typedef unsigned long TIME_MS;
 typedef unsigned long TIME_S;
 typedef unsigned int TIME_T;
 
+typedef long long DLONG_T;
+typedef DLONG_T *PDLONG_T;
+typedef float FLOAT_T;
+typedef FLOAT_T *PFLOAT_T;
+typedef signed int INT_T;
+typedef int *PINT_T;
+typedef void *PVOID_T;
+typedef char CHAR_T;
+typedef char *PCHAR_T;
+typedef signed char SCHAR_T;
+typedef unsigned char UCHAR_T;
+typedef short SHORT_T;
+typedef unsigned short USHORT_T;
+typedef short *PSHORT_T;
+typedef long LONG_T;
+typedef unsigned long ULONG_T;
+typedef long *PLONG_T;
+typedef unsigned char BYTE_T;
+typedef BYTE_T *PBYTE_T;
+typedef uint32_t UINT_T;
+typedef uint32_t *PUINT_T;
+typedef long long int INT64_T;
+typedef INT64_T *PINT64_T;
+typedef unsigned long long int UINT64_T;
+typedef UINT64_T *PUINT64_T;
+typedef uint32_t UINT32_T;
+typedef uint32_t *PUINT32_T;
+typedef int INT32_T;
+typedef int *PINT32_T;
+typedef short INT16_T;
+typedef INT16_T *PINT16_T;
+typedef unsigned short UINT16_T;
+typedef UINT16_T *PUINT16_T;
+typedef signed char INT8_T;
+typedef INT8_T *PINT8_T;
+typedef unsigned char UINT8_T;
+typedef UINT8_T *PUINT8_T;
+typedef double DOUBLE_T;
+typedef unsigned short WORD_T;
+typedef WORD_T *PWORD_T;
+typedef unsigned int DWORD_T;
+typedef DWORD_T *PDWORD_T;
+
 /* The TuyaOS vocabulary the upstream cloud libraries are written in. Every
  * other platform's header carries these; they are aliases of the stdint /
  * stddef types, not a bridge to any TuyaOpen contract type. */
@@ -39,6 +82,14 @@ typedef size_t SIZE_T;
 
 #ifndef INLINE
 #define INLINE inline
+#endif
+
+#ifndef VOID
+#define VOID void
+#endif
+
+#ifndef VOID_T
+#define VOID_T void
 #endif
 
 #ifndef SIZEOF
@@ -763,6 +814,15 @@ typedef enum {
     TUYA_GPIO_IRQ_LOW,
     TUYA_GPIO_IRQ_HIGH,
 } TUYA_GPIO_IRQ_E;
+
+typedef enum {
+    TUYA_GPIO_DRIVE_CAP_0 = 0,
+    TUYA_GPIO_DRIVE_CAP_1,
+    TUYA_GPIO_DRIVE_CAP_2,
+    TUYA_GPIO_DRIVE_CAP_3,
+    TUYA_GPIO_DRIVE_CAP_4,
+    TUYA_GPIO_DRIVE_CAP_MAX,
+} TUYA_GPIO_DRIVE_CAP_E;
 
 /**
  * @brief gpio config
@@ -1508,6 +1568,20 @@ typedef struct {
 
 typedef struct {
     uint32_t clk;
+    uint8_t n_lanes;
+    uint16_t width;
+    uint16_t height;
+    TUYA_DISPLAY_PIXEL_FMT_E pixel_fmt;
+    uint16_t hsync_back_porch;
+    uint16_t hsync_front_porch;
+    uint16_t vsync_back_porch;
+    uint16_t vsync_front_porch;
+    uint8_t hsync_pulse_width;
+    uint8_t vsync_pulse_width;
+} TUYA_MIPI_BASE_CFG_T;
+
+typedef struct {
+    uint32_t clk;
     uint8_t data_bits;// 8,9,16,18,24
     uint16_t width;
     uint16_t height;
@@ -1523,12 +1597,41 @@ typedef void (*TUYA_MCU8080_ISR_CB)(TUYA_MCU8080_EVENT_E event);
 
 typedef enum {
     TUYA_FRAME_FMT_UNKNOWN = 0,
-    TUYA_FRAME_FMT_YUV422,
-    TUYA_FRAME_FMT_YUV420,
-    TUYA_FRAME_FMT_RGB565,
-    TUYA_FRAME_FMT_RGB888,
-    TUYA_FRAME_FMT_JPEG,
-    TUYA_FRAME_FMT_H264,
+
+    /* --- packed YUV 4:2:2 --- */
+    TUYA_FRAME_FMT_YUYV     = (1U << 0),
+    TUYA_FRAME_FMT_VYUY     = (1U << 1),
+    TUYA_FRAME_FMT_UYVY     = (1U << 2),
+    TUYA_FRAME_FMT_YYUV     = (1U << 3),
+    TUYA_FRAME_FMT_VUYY     = (1U << 4),
+    TUYA_FRAME_FMT_UVYY     = (1U << 5),
+
+    /* --- planar / semi-planar YUV --- */
+    TUYA_FRAME_FMT_YUV422   = (1U << 6),
+    TUYA_FRAME_FMT_YUV420   = (1U << 7),
+    TUYA_FRAME_FMT_YUV444   = (1U << 8),
+    TUYA_FRAME_FMT_NV12     = (1U << 9),
+
+    /* --- RGB / ARGB --- */
+    TUYA_FRAME_FMT_RGB565   = (1U << 10),
+    TUYA_FRAME_FMT_RGB666   = (1U << 11),
+    TUYA_FRAME_FMT_RGB888   = (1U << 12),
+    TUYA_FRAME_FMT_ARGB8888 = (1U << 13),
+    TUYA_FRAME_FMT_ABGR8888 = (1U << 14),
+
+    /* --- coded streams --- */
+    TUYA_FRAME_FMT_JPEG     = (1U << 15),
+    TUYA_FRAME_FMT_H264     = (1U << 16),
+    TUYA_FRAME_FMT_H264_I   = (1U << 17),
+    TUYA_FRAME_FMT_H264_P   = (1U << 18),
+    TUYA_FRAME_FMT_H264_B   = (1U << 19),
+    TUYA_FRAME_FMT_H265     = (1U << 20),
+
+    /* --- raw Bayer phase, CMOS sensor output --- */
+    TUYA_FRAME_FMT_BGGR10   = (1U << 21),
+    TUYA_FRAME_FMT_GBRG10   = (1U << 22),
+    TUYA_FRAME_FMT_GRBG10   = (1U << 23),
+    TUYA_FRAME_FMT_RGGB10   = (1U << 24),
 } TUYA_FRAME_FMT_E;
 
 typedef enum {
@@ -1608,6 +1711,119 @@ typedef struct {
     TUYA_DVP_ENCODED_QUALITY encoded_quality;
     TUYA_DVP_TKL_CFG_T inter_cfg;
 } TUYA_DVP_CFG_T;
+
+typedef enum {
+    TUYA_FRAME_ROTATE_0,
+    TUYA_FRAME_ROTATE_90,
+    TUYA_FRAME_ROTATE_180,
+    TUYA_FRAME_ROTATE_270,
+} TUYA_FRAME_ROTATE_E;
+
+typedef enum {
+    TUYA_CAMERA_FRAME_CHANNEL_0   = 0,
+    TUYA_CAMERA_FRAME_CHANNEL_1   = 1,
+    TUYA_CAMERA_FRAME_CHANNEL_2   = 2,
+    TUYA_CAMERA_FRAME_CHANNEL_3   = 3,
+    TUYA_CAMERA_FRAME_CHANNEL_4   = 4,
+    TUYA_CAMERA_FRAME_CHANNEL_5   = 5,
+    TUYA_CAMERA_FRAME_CHANNEL_6   = 6,
+    TUYA_CAMERA_FRAME_CHANNEL_7   = 7,
+    TUYA_CAMERA_FRAME_CHANNEL_8   = 8,
+    TUYA_CAMERA_FRAME_CHANNEL_9   = 9,
+    TUYA_CAMERA_FRAME_CHANNEL_MAX = 10,
+} TUYA_CAMERA_FRAME_CHANNEL_E;
+
+typedef struct TUYA_MEDIA_BUF_S TUYA_MEDIA_BUF_T;
+
+struct TUYA_MEDIA_BUF_S {
+    UINT8_T *buffer;
+    UINT32_T length;
+    VOID_T (*free_cb)(TUYA_MEDIA_BUF_T *frame);
+
+    TUYA_CAMERA_FRAME_CHANNEL_E channel;
+    TUYA_FRAME_FMT_E format;
+    UINT64_T timestamp;
+
+    /* pixel formats */
+    UINT16_T width;
+    UINT16_T height;
+
+    VOID_T *priv;
+    VOID_T *user_args;
+};
+
+#define TUYA_MEDIA_BUF_HDR  (((UINT32_T)sizeof(TUYA_MEDIA_BUF_T) + 63U) & ~(UINT32_T)63U)
+
+typedef enum {
+    /* lifecycle */
+    TUYA_CAMERA_EVENT_NONE = 0,
+    TUYA_CAMERA_EVENT_CONNECT,
+    TUYA_CAMERA_EVENT_DISCONNECT,
+    TUYA_CAMERA_EVENT_INIT,
+    TUYA_CAMERA_EVENT_START,
+    TUYA_CAMERA_EVENT_STOP,
+    TUYA_CAMERA_EVENT_DEINIT,
+    /* channel-scoped flow faults; values 7-15 reserved */
+    TUYA_CAMERA_EVENT_ERR_INIT = 16,
+    TUYA_CAMERA_EVENT_ERR_START,
+    TUYA_CAMERA_EVENT_ERR_STOP,
+    TUYA_CAMERA_EVENT_ERR_DEINIT,
+    TUYA_CAMERA_EVENT_ERR_OVERFLOW_CH1,
+    TUYA_CAMERA_EVENT_ERR_OVERFLOW_CH2,
+    TUYA_CAMERA_EVENT_ERR_OVERFLOW_CH3,
+    TUYA_CAMERA_EVENT_ERR_TIMEOUT_CH1,
+    TUYA_CAMERA_EVENT_ERR_TIMEOUT_CH2,
+    TUYA_CAMERA_EVENT_ERR_TIMEOUT_CH3,
+    /* hardware-scoped faults */
+    TUYA_CAMERA_EVENT_ERR_GPU,
+    TUYA_CAMERA_EVENT_ERR_VENC,
+    TUYA_CAMERA_EVENT_ERR_VDEC,
+    /* peripheral-scoped faults */
+    TUYA_CAMERA_EVENT_ERR_SENSOR,
+    TUYA_CAMERA_EVENT_ERR_CSI,
+    TUYA_CAMERA_EVENT_ERR_USB,
+    TUYA_CAMERA_EVENT_ERR_ALLOC,
+    TUYA_CAMERA_EVENT_ERR_BAD_FORMAT,
+} TUYA_CAMERA_EVENT_E;
+
+typedef VOID (*TUYA_CAMERA_EVENT_CB)(TUYA_CAMERA_EVENT_E event, VOID_T *arg);
+typedef VOID_T (*TUYA_MEDIA_BUF_CB)(const TUYA_MEDIA_BUF_T *buf);
+
+typedef enum {
+    TUYA_ENCODE_BITRATE_LEVEL_LOW    = 1,
+    TUYA_ENCODE_BITRATE_LEVEL_MEDIUM = 2,
+    TUYA_ENCODE_BITRATE_LEVEL_HIGH   = 3,
+    TUYA_ENCODE_BITRATE_LEVEL_MAX    = 4,
+} TUYA_ENCODE_BITRATE_LEVEL_E;
+
+typedef struct {
+    UINT16_T         width;
+    UINT16_T         height;
+    UINT8_T          fps;
+    TUYA_FRAME_FMT_E format;
+} TUYA_CAMERA_FRAME_CFG_T;
+
+typedef struct {
+    TUYA_CAMERA_FRAME_CHANNEL_E channel;
+    TUYA_FRAME_ROTATE_E         rotate;
+    UINT16_T                    width;
+    UINT16_T                    height;
+    TUYA_FRAME_FMT_E            format;
+    UINT32_T                    gop;
+    TUYA_ENCODE_BITRATE_LEVEL_E level;
+    TUYA_MEDIA_BUF_CB           cb;
+    VOID_T                     *arg;
+} TUYA_MEDIA_OUTPUT_CFG_T;
+
+typedef struct {
+    UINT16_T dst_x;
+    UINT16_T dst_y;
+    UINT16_T w;
+    UINT16_T h;
+    TUYA_FRAME_ROTATE_E rotate;
+    TUYA_FRAME_FMT_E format;
+    const VOID *data;
+} TUYA_OSD_T;
 
 /**
  * @brief timer num

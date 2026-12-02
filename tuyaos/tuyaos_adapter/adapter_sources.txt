@@ -2,6 +2,7 @@ src/system/tkl_output.c
 src/system/tkl_system.c
 src/driver/tkl_uart.c CONFIG_ENABLE_UART
 src/driver/tkl_mipi_dsi.c CONFIG_ENABLE_MIPI_DSI
+src/driver/tkl_dma2d.c CONFIG_ENABLE_DMA2D
 src/driver/tkl_8080.c CONFIG_ENABLE_MCU8080
 src/driver/tkl_gpio.c CONFIG_ENABLE_GPIO
 src/driver/tkl_pinmux.c
@@ -10,6 +11,7 @@ src/driver/tkl_pwm.c CONFIG_ENABLE_PWM
 src/driver/tkl_timer.c CONFIG_ENABLE_TIMER
 src/driver/tkl_spi.c CONFIG_ENABLE_SPI
 src/driver/tkl_dvp.c CONFIG_ENABLE_DVP
+src/driver/tkl_mipi_csi.c CONFIG_ENABLE_MIPI_CSI
 src/system/tkl_thread.c
 src/system/tkl_mutex.c
 src/system/tkl_semaphore.c

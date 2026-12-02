@@ -91,6 +91,8 @@ class Feature:
     # stack, so the vendor archive belongs on the link line only while that
     # switch is unset. See the feature's removal_note.
     kconfig_inverted: bool = False
+    sources_by_chip: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    includes_by_chip: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     @property
     def libraries(self) -> tuple[str, ...]:
@@ -262,6 +264,56 @@ CAMERA = Feature(
         "include_lib/driver/device/video",
         "include_lib/server",
     ),
+    sources_by_chip=(
+        (
+            "wl83",
+            (
+                "apps/common/camera/isp_scenes.c",
+                "apps/common/camera/isp_tools.c",
+                "apps/common/camera/gc1084_mipi/gc1084_mipi.c",
+                "apps/common/camera/gc1084_mipi/gc1084_mipi_ae.c",
+                "apps/common/camera/gc1084_mipi/gc1084_mipi_awb.c",
+                "apps/common/camera/gc1084_mipi/gc1084_mipi_iq.c",
+                "apps/common/camera/gc2145_mipi/gc2145_mipi.c",
+                "apps/common/camera/h63p_mipi/h63p_mipi.c",
+                "apps/common/camera/h63p_mipi/h63p_mipi_ae.c",
+                "apps/common/camera/h63p_mipi/h63p_mipi_awb.c",
+                "apps/common/camera/h63p_mipi/h63p_mipi_iq.c",
+                "apps/common/camera/sc1336_mipi/sc1336_mipi.c",
+                "apps/common/camera/sc1336_mipi/sc1336_mipi_ae.c",
+                "apps/common/camera/sc1336_mipi/sc1336_mipi_awb.c",
+                "apps/common/camera/sc1336_mipi/sc1336_mipi_iq.c",
+                "apps/common/camera/sc1345_mipi/SC1345_mipi.c",
+                "apps/common/camera/sc1345_mipi/SC1345_mipi_ae.c",
+                "apps/common/camera/sc1345_mipi/SC1345_mipi_awb.c",
+                "apps/common/camera/sc1345_mipi/SC1345_mipi_iq.c",
+                "apps/common/camera/sc1346_mipi/SC1346_mipi.c",
+                "apps/common/camera/sc1346_mipi/SC1346_mipi_ae.c",
+                "apps/common/camera/sc1346_mipi/SC1346_mipi_awb.c",
+                "apps/common/camera/sc1346_mipi/SC1346_mipi_iq.c",
+            ),
+        ),
+    ),
+    includes_by_chip=(
+        (
+            "wl83",
+            (
+                "include_lib/driver/cpu/{cpu}/asm",
+                "include_lib/driver/device/video",
+                "include_lib/driver/device/video/pipeline",
+                "include_lib/driver/device/video/pipeline/buffer",
+                "include_lib/driver/device/video/pipeline/core",
+                "include_lib/server",
+                "apps/common/camera",
+                "apps/common/camera/gc1084_mipi",
+                "apps/common/camera/gc2145_mipi",
+                "apps/common/camera/h63p_mipi",
+                "apps/common/camera/sc1336_mipi",
+                "apps/common/camera/sc1345_mipi",
+                "apps/common/camera/sc1346_mipi",
+            ),
+        ),
+    ),
     removal_note=(
         "Removing the camera drops the sensor drivers and the ISP scene tables, "
         "video_rec_server.a and the video device include path. video_rec_server.a "
@@ -419,6 +471,10 @@ DISPLAY_LIBRARIES: tuple[tuple[str, Optional[str]], ...] = (("video.a", "display
 # vendor demos that use the camera (demo_DevKitBoard, demo_ui) all link it.
 CAMERA_LIBRARIES: tuple[tuple[str, Optional[str]], ...] = (("video_rec_server.a", "camera"),)
 
+CAMERA_LIBRARIES_BY_CHIP: Mapping[str, tuple[tuple[str, Optional[str]], ...]] = {
+    "wl83": (("video_engine.a", "camera"), ("video.a", "camera")),
+}
+
 
 def _owned_library_entries() -> tuple[tuple[str, Optional[str]], ...]:
     """Every archive the link line can carry, with its owner, in no order.
@@ -429,6 +485,8 @@ def _owned_library_entries() -> tuple[tuple[str, Optional[str]], ...]:
     entries = list(LINK_ORDER)
     entries.extend(DISPLAY_LIBRARIES)
     entries.extend(CAMERA_LIBRARIES)
+    for chip_entries in CAMERA_LIBRARIES_BY_CHIP.values():
+        entries.extend(chip_entries)
     for chip_entries in CHIP_LIBRARIES.values():
         entries.extend(chip_entries)
     return tuple(entries)
@@ -465,7 +523,8 @@ def enabled_features(params: Mapping[str, str], *, has_display: bool) -> tuple[s
             # being set to y is what enables the feature. Neither set means
             # no camera is built, which is the default.
             if (params.get("CONFIG_JIELI_BOARD_CAMERA_GC2145", "").strip() in TRUTHY or
-                    params.get("CONFIG_JIELI_BOARD_CAMERA_GC0310", "").strip() in TRUTHY):
+                    params.get("CONFIG_JIELI_BOARD_CAMERA_GC0310", "").strip() in TRUTHY or
+                    params.get("CONFIG_ENABLE_BOARD_CAMERA_CSI2", "").strip() in TRUTHY):
                 enabled.append(name)
             continue
         if feature.kconfig is None:
@@ -502,10 +561,33 @@ def link_libraries(chip_name: str, enabled: Iterable[str], *,
     ordered.extend(
         archive for archive, owner in CAMERA_LIBRARIES if owner is None or owner in wanted
     )
-    return tuple(ordered)
+    ordered.extend(
+        archive
+        for archive, owner in CAMERA_LIBRARIES_BY_CHIP.get(chip_name, ())
+        if owner is None or owner in wanted
+    )
+    return tuple(dict.fromkeys(ordered))
 
 
-def feature_sources(enabled: Iterable[str]) -> tuple[str, ...]:
+def chip_feature_sources(name: str, chip_name: str) -> tuple[str, ...]:
+    feature = FEATURES[name]
+    for entry_chip, entry_sources in feature.sources_by_chip:
+        if entry_chip == chip_name:
+            return entry_sources
+    return feature.sources
+
+
+def chip_feature_includes(name: str, chip_name: str, cpu: str) -> tuple[str, ...]:
+    feature = FEATURES[name]
+    raw = feature.includes
+    for entry_chip, entry_includes in feature.includes_by_chip:
+        if entry_chip == chip_name:
+            raw = entry_includes
+            break
+    return tuple(directory.format(cpu=cpu) for directory in raw)
+
+
+def feature_sources(enabled: Iterable[str], chip_name: str = "wl82") -> tuple[str, ...]:
     """Return feature-owned sources in the order the overlay appends them.
 
     De-duplicated: the ISP scene tables belong to both DISPLAY and CAMERA, and
@@ -517,7 +599,7 @@ def feature_sources(enabled: Iterable[str]) -> tuple[str, ...]:
         source
         for name in SOURCE_ORDER
         if name in wanted
-        for source in FEATURES[name].sources
+        for source in chip_feature_sources(name, chip_name)
     )
     return tuple(dict.fromkeys(ordered))
 
