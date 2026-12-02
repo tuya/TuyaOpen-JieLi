@@ -1146,6 +1146,372 @@ OPERATE_RET tkl_dvp_set_h264_bitrate(uint32_t kbps)
 
 #else /* not a WL82 camera build */
 
+#if defined(JIELI_SELECTED_CHIP_WL83) && defined(ENABLE_DVP) && (ENABLE_DVP == 1)
+
+#include "device/video/fb.h"
+#include "asm/dcache.h"
+
+#define WL83_DVP_TAG "tkl_dvp"
+
+/* WL83 tal_image DMA2D path expects YUYV order; software fallback expects UYVY. */
+#if defined(ENABLE_DMA2D) && (ENABLE_DMA2D == 1)
+#define WL83_DVP_PACK_PAIR32(y0, y1, u, v) ((y0) | ((u) << 8) | ((y1) << 16) | ((v) << 24))
+#define WL83_DVP_STORE_PAIR8(dst, y0, y1, u, v)                                                                        \
+    do {                                                                                                               \
+        *(dst)++ = (y0);                                                                                               \
+        *(dst)++ = (u);                                                                                                \
+        *(dst)++ = (y1);                                                                                               \
+        *(dst)++ = (v);                                                                                                \
+    } while (0)
+#else
+#define WL83_DVP_PACK_PAIR32(y0, y1, u, v) ((u) | ((y0) << 8) | ((v) << 16) | ((y1) << 24))
+#define WL83_DVP_STORE_PAIR8(dst, y0, y1, u, v)                                                                        \
+    do {                                                                                                               \
+        *(dst)++ = (u);                                                                                                \
+        *(dst)++ = (y0);                                                                                               \
+        *(dst)++ = (v);                                                                                                \
+        *(dst)++ = (y1);                                                                                               \
+    } while (0)
+#endif
+
+static TUYA_DVP_CFG_T    s_wl83_cfg;
+static bool              s_wl83_inited;
+static bool              s_wl83_started;
+static TKL_MUTEX_HANDLE  s_wl83_lock;
+static TKL_THREAD_HANDLE s_wl83_thread;
+static TKL_SEM_HANDLE    s_wl83_exit_sem;
+static volatile bool     s_wl83_running;
+static void             *s_wl83_video_dev;
+static void             *s_wl83_fb_dev;
+static uint32_t          s_wl83_frame_id;
+static uint32_t          s_wl83_frame_count;
+
+static void _wl83_yuv420_to_yuv422(const uint8_t *src, uint8_t *dst, uint16_t width, uint16_t height)
+{
+    uint32_t       y_plane_sz  = (uint32_t)width * (uint32_t)height;
+    uint32_t       uv_stride   = (uint32_t)width / 2U;
+    uint32_t       uv_plane_sz = uv_stride * ((uint32_t)height / 2U);
+    const uint8_t *y_plane     = src;
+    const uint8_t *u_plane     = y_plane + y_plane_sz;
+    const uint8_t *v_plane     = u_plane + uv_plane_sz;
+
+    if (((uintptr_t)dst & 3U) == 0U && (width & 1U) == 0U) {
+        uint32_t *dst32 = (uint32_t *)(void *)dst;
+        for (uint16_t row = 0U; row < height; row++) {
+            const uint8_t *y_row = y_plane + (uint32_t)row * width;
+            const uint8_t *u_row = u_plane + ((uint32_t)row >> 1) * uv_stride;
+            const uint8_t *v_row = v_plane + ((uint32_t)row >> 1) * uv_stride;
+            for (uint32_t x = 0U; x < uv_stride; x++) {
+                uint32_t y0 = y_row[2U * x];
+                uint32_t y1 = y_row[2U * x + 1U];
+                uint32_t u  = u_row[x];
+                uint32_t v  = v_row[x];
+                *dst32++    = WL83_DVP_PACK_PAIR32(y0, y1, u, v);
+            }
+        }
+        return;
+    }
+
+    for (uint16_t row = 0U; row < height; row++) {
+        const uint8_t *y_row = y_plane + (uint32_t)row * width;
+        const uint8_t *u_row = u_plane + ((uint32_t)row >> 1) * uv_stride;
+        const uint8_t *v_row = v_plane + ((uint32_t)row >> 1) * uv_stride;
+        for (uint32_t x = 0U; x < uv_stride; x++) {
+            WL83_DVP_STORE_PAIR8(dst, y_row[2U * x], y_row[2U * x + 1U], u_row[x], v_row[x]);
+        }
+    }
+}
+
+static void _wl83_close_hw_locked(void)
+{
+    if (s_wl83_fb_dev != NULL) {
+        dev_close(s_wl83_fb_dev);
+        s_wl83_fb_dev = NULL;
+    }
+    if (s_wl83_video_dev != NULL) {
+        dev_ioctl(s_wl83_video_dev, VIDIOC_OVERLAY, 0);
+        dev_close(s_wl83_video_dev);
+        s_wl83_video_dev = NULL;
+    }
+}
+
+static void _wl83_apply_aspect_crop(void *video_fd, uint32_t out_w, uint32_t out_h)
+{
+    struct video_format cur_f;
+    memset(&cur_f, 0, sizeof(cur_f));
+    cur_f.type = VIDEO_BUF_TYPE_VIDEO_OVERLAY;
+    (void)dev_ioctl(video_fd, VIDIOC_GET_FMT, (u32)&cur_f);
+
+    uint32_t src_w = (cur_f.src_width > 0U) ? cur_f.src_width : 1280U;
+    uint32_t src_h = (cur_f.src_height > 0U) ? cur_f.src_height : 720U;
+    if (src_w == 0U || src_h == 0U || out_w == 0U || out_h == 0U || (src_w * out_h == out_w * src_h)) {
+        return;
+    }
+
+    struct video_source_crop crop;
+    memset(&crop, 0, sizeof(crop));
+    if (src_w * out_h > out_w * src_h) {
+        crop.height = (int)(src_h & ~1U);
+        crop.width  = (int)(((src_h * out_w) / out_h) & ~1U);
+    } else {
+        crop.width  = (int)(src_w & ~1U);
+        crop.height = (int)(((src_w * out_h) / out_w) & ~1U);
+    }
+    if (crop.width <= 0 || crop.height <= 0) {
+        return;
+    }
+
+    crop.x_offset = (int)(((src_w - (uint32_t)crop.width) / 2U) & ~1U);
+    crop.y_offset = (int)(((src_h - (uint32_t)crop.height) / 2U) & ~1U);
+    int crop_rc   = dev_ioctl(video_fd, VIDIOC_SET_DIS_CROP, (u32)&crop);
+    if (crop_rc != 0) {
+        printf("[%s] VIDIOC_SET_DIS_CROP (%d,%d %dx%d) failed: %d\n", WL83_DVP_TAG, crop.x_offset, crop.y_offset,
+               crop.width, crop.height, crop_rc);
+    }
+}
+
+static void _wl83_dvp_task(void *arg)
+{
+    (void)arg;
+    struct fb_map_user map;
+
+    while (s_wl83_running) {
+        bool got = false;
+
+        tkl_mutex_lock(s_wl83_lock);
+        if (s_wl83_running && s_wl83_fb_dev != NULL) {
+            memset(&map, 0, sizeof(map));
+            dev_ioctl(s_wl83_fb_dev, FBIOGET_FBUFFER_INUSED, (int)&map);
+            if ((u32)map.baddr != 0U) {
+                got = true;
+            }
+        }
+        tkl_mutex_unlock(s_wl83_lock);
+
+        if (!got) {
+            tkl_system_sleep(1U);
+            continue;
+        }
+
+        uint16_t w          = (map.width > 0U) ? map.width : s_wl83_cfg.width;
+        uint16_t h          = (map.height > 0U) ? map.height : s_wl83_cfg.height;
+        uint32_t yuv420_len = (uint32_t)w * (uint32_t)h * 3U / 2U;
+        uint32_t out_len    = (uint32_t)w * (uint32_t)h * 2U;
+
+        if (yuv420_len > 0U) {
+            uintptr_t raw_addr     = (uintptr_t)map.baddr;
+            uintptr_t aligned_addr = raw_addr & ~(uintptr_t)31U;
+            uint32_t  aligned_len  = (uint32_t)(((raw_addr + yuv420_len + 31U) & ~(uintptr_t)31U) - aligned_addr);
+            DcuInvalidRegion((u32 *)aligned_addr, aligned_len);
+        }
+
+        TUYA_DVP_FRAME_MANAGE_T *frame = NULL;
+        if (s_wl83_cfg.inter_cfg.assign_cb != NULL) {
+            frame = s_wl83_cfg.inter_cfg.assign_cb(TUYA_FRAME_FMT_YUV422, s_wl83_cfg.inter_cfg.cb_param);
+        }
+        if (frame != NULL) {
+            if (frame->data != NULL && frame->data_len >= out_len) {
+                _wl83_yuv420_to_yuv422((const uint8_t *)map.baddr, frame->data, w, h);
+                frame->frame_id          = ++s_wl83_frame_id;
+                frame->is_frame_complete = 1U;
+                frame->is_i_frame        = 0U;
+                frame->frame_fmt         = TUYA_FRAME_FMT_YUV422;
+                frame->width             = w;
+                frame->height            = h;
+                frame->data_len          = out_len;
+                frame->total_frame_len   = out_len;
+            } else {
+                frame->is_frame_complete = 0U;
+                frame->data_len          = 0U;
+                frame->total_frame_len   = 0U;
+            }
+        }
+
+        tkl_mutex_lock(s_wl83_lock);
+        if (s_wl83_fb_dev != NULL && map.baddr != NULL) {
+            dev_ioctl(s_wl83_fb_dev, FBIOPUT_FBUFFER_INUSED, (int)&map);
+        }
+        tkl_mutex_unlock(s_wl83_lock);
+
+        if (frame != NULL) {
+            if (s_wl83_cfg.inter_cfg.post_cb != NULL) {
+                s_wl83_cfg.inter_cfg.post_cb(frame, s_wl83_cfg.inter_cfg.cb_param);
+            }
+            if (frame->is_frame_complete && s_wl83_frame_count++ == 0U) {
+                printf("[%s] first frame: %ux%u len=%u\n", WL83_DVP_TAG, (unsigned)w, (unsigned)h, (unsigned)out_len);
+            }
+        }
+    }
+
+    if (s_wl83_exit_sem != NULL) {
+        tkl_semaphore_post(s_wl83_exit_sem);
+    }
+}
+
+OPERATE_RET tkl_dvp_init(TUYA_DVP_CFG_T *cfg)
+{
+    if (cfg == NULL || cfg->width == 0U || cfg->height == 0U || cfg->inter_cfg.assign_cb == NULL ||
+        cfg->inter_cfg.post_cb == NULL) {
+        return OPRT_INVALID_PARM;
+    }
+    if (cfg->output_mode != TUYA_CAMERA_OUTPUT_YUV422) {
+        return OPRT_NOT_SUPPORTED;
+    }
+    if (s_wl83_lock == NULL && tkl_mutex_create_init(&s_wl83_lock) != OPRT_OK) {
+        return OPRT_COM_ERROR;
+    }
+    if (s_wl83_inited) {
+        OPERATE_RET rt = tkl_dvp_deinit();
+        if (rt != OPRT_OK) {
+            return rt;
+        }
+    }
+
+    tkl_mutex_lock(s_wl83_lock);
+    s_wl83_cfg         = *cfg;
+    s_wl83_frame_id    = 0U;
+    s_wl83_frame_count = 0U;
+    s_wl83_inited      = true;
+    tkl_mutex_unlock(s_wl83_lock);
+    return OPRT_OK;
+}
+
+OPERATE_RET tkl_dvp_start(void)
+{
+    if (!s_wl83_inited) {
+        return OPRT_RESOURCE_NOT_READY;
+    }
+
+    tkl_mutex_lock(s_wl83_lock);
+    if (s_wl83_started) {
+        tkl_mutex_unlock(s_wl83_lock);
+        return OPRT_OK;
+    }
+
+    void *video_fd = dev_open("video0.2", NULL);
+    if (video_fd == NULL) {
+        printf("[%s] dev_open(video0.2) failed\n", WL83_DVP_TAG);
+        tkl_mutex_unlock(s_wl83_lock);
+        return OPRT_COM_ERROR;
+    }
+
+    struct video_format f;
+    memset(&f, 0, sizeof(f));
+    f.type         = VIDEO_BUF_TYPE_VIDEO_OVERLAY;
+    f.win.width    = s_wl83_cfg.width;
+    f.win.height   = s_wl83_cfg.height;
+    f.pixelformat  = VIDEO_PIX_FMT_YUV420;
+    f.private_data = (void *)"fb5";
+
+    if (dev_ioctl(video_fd, VIDIOC_SET_FMT, (u32)&f) != 0) {
+        printf("[%s] VIDIOC_SET_FMT %ux%u failed\n", WL83_DVP_TAG, s_wl83_cfg.width, s_wl83_cfg.height);
+        dev_close(video_fd);
+        tkl_mutex_unlock(s_wl83_lock);
+        return OPRT_COM_ERROR;
+    }
+    if (dev_ioctl(video_fd, VIDIOC_OVERLAY, 1) != 0) {
+        printf("[%s] VIDIOC_OVERLAY(1) failed\n", WL83_DVP_TAG);
+        dev_close(video_fd);
+        tkl_mutex_unlock(s_wl83_lock);
+        return OPRT_COM_ERROR;
+    }
+
+    _wl83_apply_aspect_crop(video_fd, s_wl83_cfg.width, s_wl83_cfg.height);
+
+    u32   fb_parm = (VIDEO_PIX_FMT_YUV420 << 16) | 0;
+    void *fb_fd   = dev_open("fb5", (void *)(uintptr_t)fb_parm);
+    if (fb_fd == NULL) {
+        printf("[%s] dev_open(fb5) failed\n", WL83_DVP_TAG);
+        dev_ioctl(video_fd, VIDIOC_OVERLAY, 0);
+        dev_close(video_fd);
+        tkl_mutex_unlock(s_wl83_lock);
+        return OPRT_COM_ERROR;
+    }
+
+    s_wl83_video_dev = video_fd;
+    s_wl83_fb_dev    = fb_fd;
+    if (s_wl83_exit_sem == NULL) {
+        (void)tkl_semaphore_create_init(&s_wl83_exit_sem, 0, 1);
+    } else {
+        while (tkl_semaphore_wait(s_wl83_exit_sem, 0U) == OPRT_OK) {
+        }
+    }
+    s_wl83_running = true;
+    tkl_mutex_unlock(s_wl83_lock);
+
+    if (tkl_thread_create(&s_wl83_thread, "tkl_dvp_wl83", 4096, TKL_THREAD_PRI_ABOVE_NORMAL, _wl83_dvp_task, NULL) !=
+        OPRT_OK) {
+        tkl_mutex_lock(s_wl83_lock);
+        s_wl83_running = false;
+        _wl83_close_hw_locked();
+        tkl_mutex_unlock(s_wl83_lock);
+        return OPRT_COM_ERROR;
+    }
+
+    tkl_mutex_lock(s_wl83_lock);
+    s_wl83_started = true;
+    tkl_mutex_unlock(s_wl83_lock);
+    return OPRT_OK;
+}
+
+OPERATE_RET tkl_dvp_stop(void)
+{
+    if (!s_wl83_inited) {
+        return OPRT_RESOURCE_NOT_READY;
+    }
+
+    tkl_mutex_lock(s_wl83_lock);
+    if (!s_wl83_started) {
+        tkl_mutex_unlock(s_wl83_lock);
+        return OPRT_OK;
+    }
+    s_wl83_running = false;
+    tkl_mutex_unlock(s_wl83_lock);
+
+    if (s_wl83_thread != NULL) {
+        if (s_wl83_exit_sem != NULL && tkl_semaphore_wait(s_wl83_exit_sem, 2000U) != OPRT_OK) {
+            printf("[%s] capture thread did not stop in 2s\n", WL83_DVP_TAG);
+            return OPRT_COM_ERROR;
+        }
+        (void)tkl_thread_release(s_wl83_thread);
+        s_wl83_thread = NULL;
+    }
+
+    tkl_mutex_lock(s_wl83_lock);
+    _wl83_close_hw_locked();
+    s_wl83_started = false;
+    tkl_mutex_unlock(s_wl83_lock);
+    return OPRT_OK;
+}
+
+OPERATE_RET tkl_dvp_deinit(void)
+{
+    if (!s_wl83_inited) {
+        return OPRT_OK;
+    }
+    OPERATE_RET rt = tkl_dvp_stop();
+    if (rt != OPRT_OK) {
+        return rt;
+    }
+    if (s_wl83_exit_sem != NULL) {
+        tkl_semaphore_release(s_wl83_exit_sem);
+        s_wl83_exit_sem = NULL;
+    }
+    tkl_mutex_lock(s_wl83_lock);
+    memset(&s_wl83_cfg, 0, sizeof(s_wl83_cfg));
+    s_wl83_inited = false;
+    tkl_mutex_unlock(s_wl83_lock);
+    return OPRT_OK;
+}
+
+OPERATE_RET tkl_dvp_set_h264_bitrate(uint32_t kbps)
+{
+    (void)kbps;
+    return OPRT_NOT_SUPPORTED;
+}
+
+#else
+
 OPERATE_RET tkl_dvp_init(TUYA_DVP_CFG_T *cfg)
 {
     (void)cfg;
@@ -1168,5 +1534,7 @@ OPERATE_RET tkl_dvp_set_h264_bitrate(uint32_t kbps)
     (void)kbps;
     return OPRT_NOT_SUPPORTED;
 }
+
+#endif
 
 #endif

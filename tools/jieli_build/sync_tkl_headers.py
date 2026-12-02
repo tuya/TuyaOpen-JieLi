@@ -30,6 +30,8 @@ PORTED_HEADERS = (
     "mcu8080/tkl_8080.h",
     "media/tkl_audio.h",
     "media/tkl_media.h",
+    "mipi/tkl_mipi_csi.h",
+    "mipi/tkl_mipi_dsi.h",
     "pinmux/tkl_pinmux.h",
     "pwm/tkl_pwm.h",
     "spi/tkl_spi.h",

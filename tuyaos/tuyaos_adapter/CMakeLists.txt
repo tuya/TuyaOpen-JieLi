@@ -56,7 +56,7 @@ file(STRINGS "${JIELI_EVALUATED_KCONFIG_FILE}" JIELI_EVALUATED_KCONFIG_LINES)
 # Kconfiglib omits this bool when ENABLE_DISPLAY is off. When display is on,
 # write_config emits an explicit n for the visible default, so only an
 # explicitly disabled display permits this gate to be absent.
-set(JIELI_OPTIONAL_ADAPTER_SOURCE_GATES CONFIG_ENABLE_MIPI_DSI)
+set(JIELI_OPTIONAL_ADAPTER_SOURCE_GATES CONFIG_ENABLE_MIPI_DSI CONFIG_ENABLE_MIPI_CSI CONFIG_ENABLE_DMA2D)
 
 function(jieli_lookup_evaluated_config symbol output_variable)
     set(config_value "")

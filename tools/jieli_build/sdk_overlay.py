@@ -25,7 +25,7 @@ from typing import Iterable, Mapping, Optional
 from .audio_profile import AUDIO_PROFILES, apply_audio_profile
 from .board_config import (
     camera_path, configure_audio_board, configure_board_memory, configure_camera_app_config,
-    configure_camera_board, configure_dual_bank_app_config,
+    configure_camera_board, configure_camera_board_header, configure_dual_bank_app_config,
     configure_flash_reserved_area,
     configure_full_stack_app_config, configure_full_stack_board, configure_lcd_app_config,
     configure_lcd_board, configure_lcd_board_header, configure_log_uart_baudrate,
@@ -43,6 +43,7 @@ from .feature_map import (
     FEATURES,
     SDK_SOURCE_PREFIX,
     TRUTHY,
+    chip_feature_includes,
     enabled_features,
     feature_defines,
     feature_sources,
@@ -52,7 +53,7 @@ from .feature_map import (
 # Kconfiglib omits this bool when ENABLE_DISPLAY is off. When display is on,
 # write_config emits an explicit n for the visible default, so only an
 # explicitly disabled display permits this gate to be absent.
-OPTIONAL_ADAPTER_SOURCE_GATES = frozenset({"CONFIG_ENABLE_MIPI_DSI"})
+OPTIONAL_ADAPTER_SOURCE_GATES = frozenset({"CONFIG_ENABLE_MIPI_DSI", "CONFIG_ENABLE_MIPI_CSI", "CONFIG_ENABLE_DMA2D"})
 
 # SDK-root-relative sources that keep the vendor USB slave stack serviced while
 # the Tuya app runs. msd_upgrade.c owns go_mask_usb_updata() and user_setup.c
@@ -978,16 +979,25 @@ def create_staging_tree(
         if facts.display is not None:
             configure_lcd_board_header(board_header, facts)
             configure_lcd_app_config(app_config_file)
-            configure_lcd_board(board_file)
+            # Standard tkl_mipi_dsi drives DSI/DMM directly from tdd_display_mipi,
+            # so skip registering the vendor "lcd" device in board.c to prevent
+            # lcd_early_init_task() from racing panel reset and DCS init.
     else:
         configure_usb_download_app_config(app_config_file, usb_cdc_log)
     configure_peripheral_header(board_file, config_values)
     camera = camera_path(config_values)
     if camera is not None:
-        if chip.name != "wl82":
-            raise BuildError("the Jieli camera adapter is implemented for WL82 only")
-        configure_camera_app_config(app_config_file, camera, config_values)
-        configure_camera_board(board_file, camera, config_values)
+        if chip.name == "wl83":
+            if camera not in ("wl83_csi2", "wl83_dvp0"):
+                raise BuildError(f"unsupported WL83 camera path: {camera}")
+            configure_camera_board_header(board_header, camera)
+            configure_camera_app_config(app_config_file, camera, config_values)
+            configure_camera_board(board_file, camera, config_values)
+        elif chip.name == "wl82":
+            configure_camera_app_config(app_config_file, camera, config_values)
+            configure_camera_board(board_file, camera, config_values)
+        else:
+            raise BuildError(f"the Jieli camera adapter is unsupported for chip: {chip.name}")
     if profile is not None and profile.board_declarations:
         configure_audio_board(board_file, audio_config_source, profile)
     if chip.name == "wl83":
@@ -1071,7 +1081,7 @@ def create_staging_tree(
     # the board declaring a panel is what puts "display" in that set, so listing
     # the display sources separately here would emit them twice and the linker
     # would reject the duplicate objects.
-    feature_source_list = list(feature_sources(features))
+    feature_source_list = list(feature_sources(features, chip_name=chip.name))
     if camera == "dvp":
         # The board's TDD driver configures the GC2145 over TKL I2C before the
         # capture device opens. Keeping the vendor GC2145 driver would let the
@@ -1139,12 +1149,9 @@ def create_staging_tree(
         for include in lcd_include_lines(chip.cpu):
             content += f"    {include} \\\n"
     if "camera" in features:
-        # The camera TKL includes video.h / video_ioctl.h / camera.h from the
-        # vendor device tree, and the sensor drivers live under
-        # apps/common/camera; the demo_hello profile carries neither path.
-        content += "    -I../../../../../include_lib/driver/device/video \\\n"
-        content += "    -I../../../../../include_lib/server \\\n"
         content += "    -I../../../../../apps/common/camera \\\n"
+        for include in chip_feature_includes("camera", chip.name, chip.cpu):
+            content += f"    -I../../../../../{include} \\\n"
     content += "    -I../../../../../include_lib/btstack \\\n"
     content += "    -I../../../../../include_lib/btstack/le \\\n"
     content += "    -I../../../../../include_lib/btctrler \\\n"
@@ -1170,7 +1177,7 @@ def create_staging_tree(
     content += "INCLUDES += -I../../../../../include_lib/net\n"
     selected_chip_define = "JIELI_SELECTED_CHIP_WL83" if chip.name == "wl83" else "JIELI_SELECTED_CHIP_WL82"
     content += f"DEFINES += -D{selected_chip_define}=1\n"
-    if camera is not None:
+    if camera is not None and not camera.startswith("wl83_"):
         # The vendor make is handed no Kconfig -D, so the capture backend the
         # selected camera module needs and the buffer geometry are restated
         # here. The dimensions must match CONFIG_VIDEO*_IMAGE_* staged into
