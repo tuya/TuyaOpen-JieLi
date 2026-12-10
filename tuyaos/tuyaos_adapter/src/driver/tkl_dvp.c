@@ -935,7 +935,8 @@ OPERATE_RET tkl_dvp_init(TUYA_DVP_CFG_T *cfg)
         return OPRT_NOT_SUPPORTED;
     }
 #else
-    if (cfg->output_mode != TUYA_CAMERA_OUTPUT_YUV422) {
+    if (cfg->output_mode != TUYA_CAMERA_OUTPUT_YUV422 && cfg->output_mode != TUYA_CAMERA_OUTPUT_JPEG &&
+        cfg->output_mode != TUYA_CAMERA_OUTPUT_JPEG_YUV422_BOTH) {
         return OPRT_NOT_SUPPORTED;
     }
 #endif
@@ -1150,8 +1151,12 @@ OPERATE_RET tkl_dvp_set_h264_bitrate(uint32_t kbps)
 
 #include "device/video/fb.h"
 #include "asm/dcache.h"
+#include "asm/jpeg_codec.h"
 
-#define WL83_DVP_TAG "tkl_dvp"
+#define WL83_DVP_TAG               "tkl_dvp"
+#define WL83_DVP_JPEG_STRIDE_FRAMES 4U
+#define WL83_DVP_JPEG_BUF_SIZE      (128U * 1024U)
+#define WL83_DVP_JPEG_QUALITY       8U
 
 /* WL83 tal_image DMA2D path expects YUYV order; software fallback expects UYVY. */
 #if defined(ENABLE_DMA2D) && (ENABLE_DMA2D == 1)
@@ -1185,6 +1190,9 @@ static void             *s_wl83_video_dev;
 static void             *s_wl83_fb_dev;
 static uint32_t          s_wl83_frame_id;
 static uint32_t          s_wl83_frame_count;
+static uint32_t          s_wl83_jpeg_div;
+static bool              s_wl83_jpeg_codec_inited;
+static uint8_t           s_wl83_jpeg_buf[WL83_DVP_JPEG_BUF_SIZE + 32U] __attribute__((aligned(32)));
 
 static void _wl83_yuv420_to_yuv422(const uint8_t *src, uint8_t *dst, uint16_t width, uint16_t height)
 {
@@ -1305,8 +1313,13 @@ static void _wl83_dvp_task(void *arg)
             DcuInvalidRegion((u32 *)aligned_addr, aligned_len);
         }
 
+        bool want_raw  = (s_wl83_cfg.output_mode == TUYA_CAMERA_OUTPUT_YUV422 ||
+                          s_wl83_cfg.output_mode == TUYA_CAMERA_OUTPUT_JPEG_YUV422_BOTH);
+        bool want_jpeg = (s_wl83_cfg.output_mode == TUYA_CAMERA_OUTPUT_JPEG ||
+                          s_wl83_cfg.output_mode == TUYA_CAMERA_OUTPUT_JPEG_YUV422_BOTH);
+
         TUYA_DVP_FRAME_MANAGE_T *frame = NULL;
-        if (s_wl83_cfg.inter_cfg.assign_cb != NULL) {
+        if (want_raw && s_wl83_cfg.inter_cfg.assign_cb != NULL) {
             frame = s_wl83_cfg.inter_cfg.assign_cb(TUYA_FRAME_FMT_YUV422, s_wl83_cfg.inter_cfg.cb_param);
         }
         if (frame != NULL) {
@@ -1327,6 +1340,47 @@ static void _wl83_dvp_task(void *arg)
             }
         }
 
+        TUYA_DVP_FRAME_MANAGE_T *jpeg_frame = NULL;
+        if (want_jpeg && ((s_wl83_jpeg_div++ % WL83_DVP_JPEG_STRIDE_FRAMES) == 0U) &&
+            s_wl83_cfg.inter_cfg.assign_cb != NULL) {
+            struct jpeg_encode_req req;
+            uintptr_t              y_size = (uintptr_t)w * (uintptr_t)h;
+
+            DcuFlushinvRegion((u32 *)s_wl83_jpeg_buf, WL83_DVP_JPEG_BUF_SIZE);
+            memset(&req, 0, sizeof(req));
+            req.q        = WL83_DVP_JPEG_QUALITY;
+            req.format   = JPG_SAMP_FMT_YUV420;
+            req.data.buf = s_wl83_jpeg_buf;
+            req.data.len = WL83_DVP_JPEG_BUF_SIZE;
+            req.width    = w;
+            req.height   = h;
+            req.y        = (u8 *)map.baddr;
+            req.u        = (u8 *)((const uint8_t *)map.baddr + y_size);
+            req.v        = (u8 *)((const uint8_t *)map.baddr + y_size + y_size / 4U);
+
+            if (jpeg_encode_one_image(&req) == 0 && req.data.len > 0U && req.data.len <= WL83_DVP_JPEG_BUF_SIZE) {
+                DcuFlushinvRegion((u32 *)s_wl83_jpeg_buf, (req.data.len + 31U) & ~31U);
+                jpeg_frame = s_wl83_cfg.inter_cfg.assign_cb(TUYA_FRAME_FMT_JPEG, s_wl83_cfg.inter_cfg.cb_param);
+                if (jpeg_frame != NULL) {
+                    if (jpeg_frame->data != NULL && jpeg_frame->data_len >= req.data.len) {
+                        memcpy(jpeg_frame->data, s_wl83_jpeg_buf, req.data.len);
+                        jpeg_frame->frame_id          = ++s_wl83_frame_id;
+                        jpeg_frame->is_frame_complete = 1U;
+                        jpeg_frame->is_i_frame        = 1U;
+                        jpeg_frame->frame_fmt         = TUYA_FRAME_FMT_JPEG;
+                        jpeg_frame->width             = w;
+                        jpeg_frame->height            = h;
+                        jpeg_frame->data_len          = req.data.len;
+                        jpeg_frame->total_frame_len   = req.data.len;
+                    } else {
+                        jpeg_frame->is_frame_complete = 0U;
+                        jpeg_frame->data_len          = 0U;
+                        jpeg_frame->total_frame_len   = 0U;
+                    }
+                }
+            }
+        }
+
         tkl_mutex_lock(s_wl83_lock);
         if (s_wl83_fb_dev != NULL && map.baddr != NULL) {
             dev_ioctl(s_wl83_fb_dev, FBIOPUT_FBUFFER_INUSED, (int)&map);
@@ -1341,6 +1395,9 @@ static void _wl83_dvp_task(void *arg)
                 printf("[%s] first frame: %ux%u len=%u\n", WL83_DVP_TAG, (unsigned)w, (unsigned)h, (unsigned)out_len);
             }
         }
+        if (jpeg_frame != NULL && s_wl83_cfg.inter_cfg.post_cb != NULL) {
+            s_wl83_cfg.inter_cfg.post_cb(jpeg_frame, s_wl83_cfg.inter_cfg.cb_param);
+        }
     }
 
     if (s_wl83_exit_sem != NULL) {
@@ -1354,7 +1411,8 @@ OPERATE_RET tkl_dvp_init(TUYA_DVP_CFG_T *cfg)
         cfg->inter_cfg.post_cb == NULL) {
         return OPRT_INVALID_PARM;
     }
-    if (cfg->output_mode != TUYA_CAMERA_OUTPUT_YUV422) {
+    if (cfg->output_mode != TUYA_CAMERA_OUTPUT_YUV422 && cfg->output_mode != TUYA_CAMERA_OUTPUT_JPEG &&
+        cfg->output_mode != TUYA_CAMERA_OUTPUT_JPEG_YUV422_BOTH) {
         return OPRT_NOT_SUPPORTED;
     }
     if (s_wl83_lock == NULL && tkl_mutex_create_init(&s_wl83_lock) != OPRT_OK) {
@@ -1371,6 +1429,7 @@ OPERATE_RET tkl_dvp_init(TUYA_DVP_CFG_T *cfg)
     s_wl83_cfg         = *cfg;
     s_wl83_frame_id    = 0U;
     s_wl83_frame_count = 0U;
+    s_wl83_jpeg_div    = 0U;
     s_wl83_inited      = true;
     tkl_mutex_unlock(s_wl83_lock);
     return OPRT_OK;
@@ -1386,6 +1445,16 @@ OPERATE_RET tkl_dvp_start(void)
     if (s_wl83_started) {
         tkl_mutex_unlock(s_wl83_lock);
         return OPRT_OK;
+    }
+
+    if ((s_wl83_cfg.output_mode == TUYA_CAMERA_OUTPUT_JPEG ||
+         s_wl83_cfg.output_mode == TUYA_CAMERA_OUTPUT_JPEG_YUV422_BOTH) &&
+        !s_wl83_jpeg_codec_inited) {
+        if (jpeg_codec_init() == 0) {
+            s_wl83_jpeg_codec_inited = true;
+        } else {
+            printf("[%s] jpeg_codec_init failed\n", WL83_DVP_TAG);
+        }
     }
 
     void *video_fd = dev_open("video0.2", NULL);

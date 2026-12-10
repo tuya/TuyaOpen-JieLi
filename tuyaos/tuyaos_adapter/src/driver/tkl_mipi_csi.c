@@ -4,7 +4,8 @@
  *
  * On WL83 this drives the vendor video0.2 + fb5 ISP/scaler raw capture path for
  * ch1 pull/push streams, invalidating D-cache before CPU reads and returning fb5
- * buffers cleanly via free_cb.
+ * buffers cleanly via free_cb. ch3 encodes the pulled I420 frame to JPEG with
+ * the vendor hardware encoder and pushes it through the output callback.
  *
  * @copyright Copyright (c) 2021-2026 Tuya Inc. All Rights Reserved.
  */
@@ -29,6 +30,11 @@
 #include "device/video/video.h"
 #include "device/video/video_ioctl.h"
 #include "asm/dcache.h"
+#include "asm/jpeg_codec.h"
+
+#define CSI_JPEG_STRIDE_FRAMES 4U
+#define CSI_JPEG_BUF_SIZE      (128U * 1024U)
+#define CSI_JPEG_QUALITY       8U
 
 typedef struct {
     TUYA_MEDIA_BUF_T   pub;
@@ -36,13 +42,23 @@ typedef struct {
     uint32_t           gen;
 } TKL_CSI_BUF_WRAP_T;
 
+typedef struct {
+    TUYA_MEDIA_BUF_T pub;
+} TKL_CSI_JPEG_BUF_T;
+
 static TKL_MUTEX_HANDLE        s_csi_lock;
 static bool                    s_initialized;
 static volatile bool           s_streaming;
 static volatile bool           s_ch_cancelled[TUYA_CAMERA_FRAME_CHANNEL_MAX];
 static bool                    s_ch1_enabled;
 static TUYA_MEDIA_OUTPUT_CFG_T s_ch1_cfg;
+static bool                    s_ch3_enabled;
+static TUYA_MEDIA_OUTPUT_CFG_T s_ch3_cfg;
 static TUYA_CAMERA_FRAME_CFG_T s_sensor_cfg;
+static uint8_t                 s_jpeg_buf[CSI_JPEG_BUF_SIZE + 32U] __attribute__((aligned(32)));
+static volatile bool           s_jpeg_in_use;
+static bool                    s_jpeg_codec_inited;
+static uint32_t                s_jpeg_frame_div;
 static TUYA_CAMERA_EVENT_CB    s_event_cb;
 static void                 *s_event_arg;
 
@@ -65,6 +81,104 @@ static void _csi_ensure_lock(void)
     if (s_csi_lock == NULL) {
         (void)tkl_mutex_create_init(&s_csi_lock);
     }
+}
+
+static bool _csi_jpeg_claim(void)
+{
+    bool     claimed  = false;
+    uint32_t irq_mask = tkl_system_enter_critical();
+
+    if (!s_jpeg_in_use) {
+        s_jpeg_in_use = true;
+        claimed       = true;
+    }
+
+    tkl_system_exit_critical(irq_mask);
+    return claimed;
+}
+
+static void _csi_jpeg_release(void)
+{
+    uint32_t irq_mask = tkl_system_enter_critical();
+
+    s_jpeg_in_use = false;
+
+    tkl_system_exit_critical(irq_mask);
+}
+
+static void _csi_jpeg_buf_free(TUYA_MEDIA_BUF_T *frame)
+{
+    if (frame == NULL) {
+        return;
+    }
+
+    _csi_jpeg_release();
+    tkl_system_free((TKL_CSI_JPEG_BUF_T *)frame);
+}
+
+static void _csi_deliver_jpeg(const uint8_t *src, uint16_t width, uint16_t height)
+{
+    struct jpeg_encode_req req;
+    TKL_CSI_JPEG_BUF_T    *wrap;
+    uintptr_t              y_size;
+
+    if (!s_ch3_enabled || s_ch3_cfg.cb == NULL || s_ch_cancelled[TUYA_CAMERA_FRAME_CHANNEL_3]) {
+        return;
+    }
+    if (src == NULL || width == 0U || height == 0U) {
+        return;
+    }
+    if ((s_jpeg_frame_div++ % CSI_JPEG_STRIDE_FRAMES) != 0U) {
+        return;
+    }
+    if (!_csi_jpeg_claim()) {
+        return;
+    }
+
+    wrap = (TKL_CSI_JPEG_BUF_T *)tkl_system_malloc(sizeof(TKL_CSI_JPEG_BUF_T));
+    if (wrap == NULL) {
+        _csi_jpeg_release();
+        _csi_emit_event(TUYA_CAMERA_EVENT_ERR_ALLOC);
+        return;
+    }
+    memset(wrap, 0, sizeof(*wrap));
+
+    y_size = (uintptr_t)width * (uintptr_t)height;
+
+    DcuFlushinvRegion((u32 *)s_jpeg_buf, CSI_JPEG_BUF_SIZE);
+
+    memset(&req, 0, sizeof(req));
+    req.q        = CSI_JPEG_QUALITY;
+    req.format   = JPG_SAMP_FMT_YUV420;
+    req.data.buf = s_jpeg_buf;
+    req.data.len = CSI_JPEG_BUF_SIZE;
+    req.width    = width;
+    req.height   = height;
+    req.y        = (u8 *)src;
+    req.u        = (u8 *)(src + y_size);
+    req.v        = (u8 *)(src + y_size + y_size / 4U);
+
+    if (jpeg_encode_one_image(&req) != 0 || req.data.len == 0U || req.data.len > CSI_JPEG_BUF_SIZE) {
+        tkl_system_free(wrap);
+        _csi_jpeg_release();
+        _csi_emit_event(TUYA_CAMERA_EVENT_ERR_VENC);
+        return;
+    }
+
+    DcuFlushinvRegion((u32 *)s_jpeg_buf, (req.data.len + 31U) & ~31U);
+
+    wrap->pub.buffer    = s_jpeg_buf;
+    wrap->pub.length    = req.data.len;
+    wrap->pub.free_cb   = _csi_jpeg_buf_free;
+    wrap->pub.channel   = TUYA_CAMERA_FRAME_CHANNEL_3;
+    wrap->pub.format    = TUYA_FRAME_FMT_JPEG;
+    wrap->pub.timestamp = (uint64_t)tkl_system_get_millisecond();
+    wrap->pub.width     = width;
+    wrap->pub.height    = height;
+    wrap->pub.priv      = wrap;
+    wrap->pub.user_args = s_ch3_cfg.arg;
+
+    s_ch3_cfg.cb(&wrap->pub);
 }
 
 static void _csi_media_buf_free(TUYA_MEDIA_BUF_T *frame)
@@ -126,7 +240,8 @@ static OPERATE_RET _csi_pull_one(TUYA_MEDIA_BUF_T **out, uint32_t timeout_ms)
         if (s_csi_lock != NULL) {
             tkl_mutex_lock(s_csi_lock);
         }
-        stopped = (!s_streaming || s_ch_cancelled[TUYA_CAMERA_FRAME_CHANNEL_1]);
+        stopped = (!s_streaming || (s_ch1_enabled && s_ch1_cfg.cb == NULL &&
+                                    s_ch_cancelled[TUYA_CAMERA_FRAME_CHANNEL_1]));
         if (!stopped && s_fb_dev != NULL) {
             memset(&wrap->map, 0, sizeof(wrap->map));
             dev_ioctl(s_fb_dev, FBIOGET_FBUFFER_INUSED, (int)&wrap->map);
@@ -158,8 +273,10 @@ static OPERATE_RET _csi_pull_one(TUYA_MEDIA_BUF_T **out, uint32_t timeout_ms)
         return OPRT_TIMEOUT;
     }
 
-    uint16_t w   = (wrap->map.width > 0U) ? wrap->map.width : s_ch1_cfg.width;
-    uint16_t h   = (wrap->map.height > 0U) ? wrap->map.height : s_ch1_cfg.height;
+    uint16_t w = (wrap->map.width > 0U) ? wrap->map.width
+                                        : (s_ch1_enabled ? s_ch1_cfg.width : s_ch3_cfg.width);
+    uint16_t h = (wrap->map.height > 0U) ? wrap->map.height
+                                         : (s_ch1_enabled ? s_ch1_cfg.height : s_ch3_cfg.height);
     uint32_t len = (uint32_t)w * (uint32_t)h * 3U / 2U;
 
     if (len > 0U && wrap->map.baddr != NULL) {
@@ -188,19 +305,35 @@ static void _csi_push_task(void *arg)
 {
     (void)arg;
     while (s_push_running) {
-        if (!s_streaming || s_ch_cancelled[TUYA_CAMERA_FRAME_CHANNEL_1]) {
+        bool              want_ch1;
+        bool              want_ch3;
+        TUYA_MEDIA_BUF_T *buf = NULL;
+        OPERATE_RET       rt;
+
+        if (!s_streaming) {
             tkl_system_sleep(20U);
             continue;
         }
 
-        TUYA_MEDIA_BUF_T *buf = NULL;
-        OPERATE_RET       rt  = _csi_pull_one(&buf, 200U);
-        if (rt == OPRT_OK && buf != NULL) {
-            if (s_ch1_cfg.cb != NULL) {
-                s_ch1_cfg.cb(buf);
-            } else if (buf->free_cb != NULL) {
-                buf->free_cb(buf);
-            }
+        want_ch1 = s_ch1_enabled && s_ch1_cfg.cb != NULL && !s_ch_cancelled[TUYA_CAMERA_FRAME_CHANNEL_1];
+        want_ch3 = s_ch3_enabled && !s_ch_cancelled[TUYA_CAMERA_FRAME_CHANNEL_3];
+        if (!want_ch1 && !want_ch3) {
+            tkl_system_sleep(20U);
+            continue;
+        }
+
+        rt = _csi_pull_one(&buf, 200U);
+        if (rt != OPRT_OK || buf == NULL) {
+            continue;
+        }
+
+        if (want_ch3) {
+            _csi_deliver_jpeg(buf->buffer, buf->width, buf->height);
+        }
+        if (want_ch1) {
+            s_ch1_cfg.cb(buf);
+        } else if (buf->free_cb != NULL) {
+            buf->free_cb(buf);
         }
     }
 
@@ -228,8 +361,11 @@ OPERATE_RET tkl_mipi_csi_init(const TUYA_MIPI_CSI_BASE_CFG_T *cfg)
     }
 
     bool                    has_ch1 = false;
+    bool                    has_ch3 = false;
     TUYA_MEDIA_OUTPUT_CFG_T ch1_cfg;
+    TUYA_MEDIA_OUTPUT_CFG_T ch3_cfg;
     memset(&ch1_cfg, 0, sizeof(ch1_cfg));
+    memset(&ch3_cfg, 0, sizeof(ch3_cfg));
 
     for (uint8_t i = 0U; i < cfg->output_num; i++) {
         const TUYA_MEDIA_OUTPUT_CFG_T *o = &cfg->outputs[i];
@@ -257,12 +393,36 @@ OPERATE_RET tkl_mipi_csi_init(const TUYA_MIPI_CSI_BASE_CFG_T *cfg)
                 return OPRT_INVALID_PARM;
             }
             has_ch1 = true;
+        } else if (o->channel == TUYA_CAMERA_FRAME_CHANNEL_3) {
+            if (has_ch3) {
+                return OPRT_INVALID_PARM;
+            }
+            if (o->format != TUYA_FRAME_FMT_JPEG) {
+                return OPRT_NOT_SUPPORTED;
+            }
+            if (o->rotate != TUYA_FRAME_ROTATE_0 || o->gop != 0U || o->level != 0) {
+                return OPRT_INVALID_PARM;
+            }
+            if (o->cb == NULL) {
+                return OPRT_INVALID_PARM;
+            }
+            ch3_cfg = *o;
+            if (ch3_cfg.width == 0U) {
+                ch3_cfg.width = cfg->sensor_cfg.width;
+            }
+            if (ch3_cfg.height == 0U) {
+                ch3_cfg.height = cfg->sensor_cfg.height;
+            }
+            if (ch3_cfg.width == 0U || ch3_cfg.height == 0U) {
+                return OPRT_INVALID_PARM;
+            }
+            has_ch3 = true;
         } else {
             return OPRT_NOT_SUPPORTED;
         }
     }
 
-    if (!has_ch1) {
+    if (!has_ch1 && !has_ch3) {
         return OPRT_INVALID_PARM;
     }
 
@@ -272,11 +432,15 @@ OPERATE_RET tkl_mipi_csi_init(const TUYA_MIPI_CSI_BASE_CFG_T *cfg)
     }
 
     tkl_mutex_lock(s_csi_lock);
-    s_sensor_cfg  = cfg->sensor_cfg;
-    s_ch1_cfg     = ch1_cfg;
-    s_ch1_enabled = true;
-    s_event_cb    = cfg->event_cb;
-    s_event_arg   = cfg->event_arg;
+    s_sensor_cfg     = cfg->sensor_cfg;
+    s_ch1_cfg        = ch1_cfg;
+    s_ch1_enabled    = has_ch1;
+    s_ch3_cfg        = ch3_cfg;
+    s_ch3_enabled    = has_ch3;
+    s_jpeg_in_use    = false;
+    s_jpeg_frame_div = 0;
+    s_event_cb       = cfg->event_cb;
+    s_event_arg      = cfg->event_arg;
     memset(s_ch_cancelled, 0, sizeof(s_ch_cancelled));
     s_initialized = true;
     tkl_mutex_unlock(s_csi_lock);
@@ -287,7 +451,7 @@ OPERATE_RET tkl_mipi_csi_init(const TUYA_MIPI_CSI_BASE_CFG_T *cfg)
 
 OPERATE_RET tkl_mipi_csi_start(void)
 {
-    if (!s_initialized || !s_ch1_enabled) {
+    if (!s_initialized || (!s_ch1_enabled && !s_ch3_enabled)) {
         return OPRT_RESOURCE_NOT_READY;
     }
 
@@ -298,11 +462,22 @@ OPERATE_RET tkl_mipi_csi_start(void)
         return OPRT_OK;
     }
 
+    if (s_ch3_enabled && !s_jpeg_codec_inited) {
+        if (jpeg_codec_init() == 0) {
+            s_jpeg_codec_inited = true;
+        } else {
+            printf("[tkl_mipi_csi] jpeg_codec_init failed\n");
+        }
+    }
+
+    uint16_t out_w = s_ch1_enabled ? s_ch1_cfg.width : s_ch3_cfg.width;
+    uint16_t out_h = s_ch1_enabled ? s_ch1_cfg.height : s_ch3_cfg.height;
+
     struct video_format f;
     memset(&f, 0, sizeof(f));
     f.type         = VIDEO_BUF_TYPE_VIDEO_OVERLAY;
-    f.win.width    = s_ch1_cfg.width;
-    f.win.height   = s_ch1_cfg.height;
+    f.win.width    = out_w;
+    f.win.height   = out_h;
     f.pixelformat  = VIDEO_PIX_FMT_YUV420;
     f.private_data = (void *)"fb5";
 
@@ -338,17 +513,17 @@ OPERATE_RET tkl_mipi_csi_start(void)
         (void)dev_ioctl(video_fd, VIDIOC_GET_FMT, (u32)&cur_f);
         uint32_t src_w = (cur_f.src_width > 0U) ? cur_f.src_width : s_sensor_cfg.width;
         uint32_t src_h = (cur_f.src_height > 0U) ? cur_f.src_height : s_sensor_cfg.height;
-        uint32_t out_w = s_ch1_cfg.width;
-        uint32_t out_h = s_ch1_cfg.height;
-        if (src_w > 0U && src_h > 0U && out_w > 0U && out_h > 0U && (src_w * out_h != out_w * src_h)) {
+        uint32_t dst_w = s_ch1_enabled ? s_ch1_cfg.width : s_ch3_cfg.width;
+        uint32_t dst_h = s_ch1_enabled ? s_ch1_cfg.height : s_ch3_cfg.height;
+        if (src_w > 0U && src_h > 0U && dst_w > 0U && dst_h > 0U && (src_w * dst_h != dst_w * src_h)) {
             struct video_source_crop crop;
             memset(&crop, 0, sizeof(crop));
-            if (src_w * out_h > out_w * src_h) {
+            if (src_w * dst_h > dst_w * src_h) {
                 crop.height = (int)(src_h & ~1U);
-                crop.width  = (int)(((src_h * out_w) / out_h) & ~1U);
+                crop.width  = (int)(((src_h * dst_w) / dst_h) & ~1U);
             } else {
                 crop.width  = (int)(src_w & ~1U);
-                crop.height = (int)(((src_w * out_h) / out_w) & ~1U);
+                crop.height = (int)(((src_w * dst_h) / dst_w) & ~1U);
             }
             if (crop.width > 0 && crop.height > 0) {
                 crop.x_offset = (int)(((src_w - (uint32_t)crop.width) / 2U) & ~1U);
@@ -379,7 +554,7 @@ OPERATE_RET tkl_mipi_csi_start(void)
     s_streaming = true;
     tkl_mutex_unlock(s_csi_lock);
 
-    if (s_ch1_cfg.cb != NULL) {
+    if (s_ch3_enabled || (s_ch1_enabled && s_ch1_cfg.cb != NULL)) {
         if (s_push_exit_sem == NULL) {
             (void)tkl_semaphore_create_init(&s_push_exit_sem, 0, 1);
         }
@@ -449,9 +624,13 @@ OPERATE_RET tkl_mipi_csi_deinit(void)
     (void)tkl_mipi_csi_stop();
 
     tkl_mutex_lock(s_csi_lock);
-    s_initialized = false;
-    s_ch1_enabled = false;
+    s_initialized    = false;
+    s_ch1_enabled    = false;
+    s_ch3_enabled    = false;
+    s_jpeg_in_use    = false;
+    s_jpeg_frame_div = 0;
     memset(&s_ch1_cfg, 0, sizeof(s_ch1_cfg));
+    memset(&s_ch3_cfg, 0, sizeof(s_ch3_cfg));
     memset(&s_sensor_cfg, 0, sizeof(s_sensor_cfg));
     memset(s_ch_cancelled, 0, sizeof(s_ch_cancelled));
     tkl_mutex_unlock(s_csi_lock);
@@ -462,6 +641,8 @@ OPERATE_RET tkl_mipi_csi_deinit(void)
 
 OPERATE_RET tkl_mipi_csi_get_frame(TUYA_CAMERA_FRAME_CHANNEL_E channel, TUYA_MEDIA_BUF_T **out, uint32_t timeout_ms)
 {
+    OPERATE_RET rt;
+
     if (out == NULL || channel != TUYA_CAMERA_FRAME_CHANNEL_1) {
         return OPRT_INVALID_PARM;
     }
@@ -472,29 +653,46 @@ OPERATE_RET tkl_mipi_csi_get_frame(TUYA_CAMERA_FRAME_CHANNEL_E channel, TUYA_MED
         return OPRT_RESOURCE_NOT_READY;
     }
 
-    return _csi_pull_one(out, timeout_ms);
+    rt = _csi_pull_one(out, timeout_ms);
+    if (rt == OPRT_OK && *out != NULL) {
+        _csi_deliver_jpeg((*out)->buffer, (*out)->width, (*out)->height);
+    }
+
+    return rt;
 }
 
 OPERATE_RET tkl_mipi_csi_resume_channel(TUYA_CAMERA_FRAME_CHANNEL_E channel)
 {
-    if (channel != TUYA_CAMERA_FRAME_CHANNEL_1) {
+    if (channel == TUYA_CAMERA_FRAME_CHANNEL_1) {
+        if (!s_initialized || !s_ch1_enabled) {
+            return OPRT_RESOURCE_NOT_READY;
+        }
+    } else if (channel == TUYA_CAMERA_FRAME_CHANNEL_3) {
+        if (!s_initialized || !s_ch3_enabled) {
+            return OPRT_RESOURCE_NOT_READY;
+        }
+    } else {
         return OPRT_NOT_SUPPORTED;
     }
-    if (!s_initialized || !s_ch1_enabled) {
-        return OPRT_RESOURCE_NOT_READY;
-    }
+
     s_ch_cancelled[channel] = false;
     return OPRT_OK;
 }
 
 OPERATE_RET tkl_mipi_csi_cancel_channel(TUYA_CAMERA_FRAME_CHANNEL_E channel)
 {
-    if (channel != TUYA_CAMERA_FRAME_CHANNEL_1) {
+    if (channel == TUYA_CAMERA_FRAME_CHANNEL_1) {
+        if (!s_initialized || !s_ch1_enabled) {
+            return OPRT_RESOURCE_NOT_READY;
+        }
+    } else if (channel == TUYA_CAMERA_FRAME_CHANNEL_3) {
+        if (!s_initialized || !s_ch3_enabled) {
+            return OPRT_RESOURCE_NOT_READY;
+        }
+    } else {
         return OPRT_NOT_SUPPORTED;
     }
-    if (!s_initialized || !s_ch1_enabled) {
-        return OPRT_RESOURCE_NOT_READY;
-    }
+
     s_ch_cancelled[channel] = true;
     return OPRT_OK;
 }
