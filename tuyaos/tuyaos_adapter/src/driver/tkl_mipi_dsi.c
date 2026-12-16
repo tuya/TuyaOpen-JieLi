@@ -381,8 +381,8 @@ OPERATE_RET tkl_mipi_dsi_flush(tkl_mipi_dsi_flush_frame_t *frame)
     s_next_addr                     = (uintptr_t)frame->buffer;
     __asm__ volatile("" ::: "memory");
 
-    /* Wait until DMM VSYNC ISR latches s_next_addr (retry once if a stale count woke us). */
-    for (int retry = 0; retry < 2 && s_next_addr != 0U; retry++) {
+    /* Wait until DMM VSYNC ISR latches s_next_addr (allow extra retries under heavy bus load). */
+    for (int retry = 0; retry < 5 && s_next_addr != 0U; retry++) {
         mipi_wait_fb_swap_finish(0);
     }
 

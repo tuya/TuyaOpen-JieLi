@@ -36,7 +36,7 @@
  * separate first write before switching to aligned chunks
  * (apps/common/update/net_update.c). Same treatment here, or every write lands
  * 0x20 bytes off once the device runs from bank B. */
-#if defined(CONFIG_DOUBLE_BANK_ENABLE) && !defined(JIELI_SELECTED_CHIP_WL83)
+#if defined(CONFIG_DOUBLE_BANK_ENABLE)
 extern u32 get_target_udate_addr(void);
 #endif
 
@@ -44,7 +44,7 @@ static uint8_t s_ota_active;
 static uint32_t s_ota_chunk = JIELI_OTA_CHUNK_DEFAULT;
 static TKL_SEM_HANDLE s_ota_finish_sem;
 static volatile int s_ota_finish_state; /* 0 running, 1 done, -1 failed */
-static uint8_t s_ota_head_buf[JIELI_OTA_CHUNK_DEFAULT];
+static uint8_t s_ota_head_buf[JIELI_OTA_CHUNK_DEFAULT + 32u];
 static uint32_t s_ota_head_len;  /* bytes needed to reach the first 4 KiB line */
 static uint32_t s_ota_head_fill; /* bytes of that head buffered so far */
 static uint32_t s_ota_written;   /* bytes handed to the engine so far */
@@ -236,19 +236,29 @@ OPERATE_RET tkl_ota_start_notify(uint32_t image_size, TUYA_OTA_TYPE_E type, TUYA
      * fail and the transfer would be abandoned after the first buffer. */
     (void)norflash_open(NULL, NULL, NULL);
     (void)norflash_ioctl(NULL, IOCTL_SET_WRITE_PROTECT, 0);
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    /* WL83 dual_bank_update_allow_check() always enables JL container parsing
+     * in dual_bank_update_write(); pass 0 like vendor net_update.c. */
+    ret = dual_bank_passive_update_init(0u, 0u, (uint16_t)JIELI_OTA_CHUNK_DEFAULT, NULL);
+#else
     ret = dual_bank_passive_update_init(0u, image_size, (uint16_t)JIELI_OTA_CHUNK_DEFAULT, NULL);
+#endif
     if (ret != 0) {
         printf("[JIELI_OTA] init failed ret=%d size=%u\n", ret, (unsigned)image_size);
         return OPRT_COM_ERROR;
     }
     max_buf = get_dual_bank_passive_update_max_buf();
     s_ota_chunk = (max_buf >= 256u) ? max_buf : JIELI_OTA_CHUNK_DEFAULT;
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    if (dual_bank_update_allow_check(0u) != 0) {
+#else
     if (dual_bank_update_allow_check(image_size) != 0) {
+#endif
         printf("[JIELI_OTA] allow_check failed size=%u\n", (unsigned)image_size);
         (void)dual_bank_passive_update_exit(NULL);
         return OPRT_COM_ERROR;
     }
-#if defined(CONFIG_DOUBLE_BANK_ENABLE) && !defined(JIELI_SELECTED_CHIP_WL83)
+#if defined(CONFIG_DOUBLE_BANK_ENABLE)
     {
         /* Bytes between the update bank start and the first 4 KiB line; the
          * head is written as one call so every later write is aligned. */
@@ -279,14 +289,18 @@ OPERATE_RET tkl_ota_start_notify(uint32_t image_size, TUYA_OTA_TYPE_E type, TUYA
 #endif
 }
 
-/* dual_bank_update_write() returns 0 on success and a non-zero error code on
- * failure; the vendor's own Tuya port aborts on any non-zero value. */
+/* WL82 dual_bank_update_write() returns 0 on success; WL83 returns the written
+ * byte count (len) on success and negative error codes on failure. */
 static OPERATE_RET jieli_ota_write(const uint8_t *data, uint32_t len)
 {
     uint32_t pos = s_ota_stream_pos;
     int ret = (int)dual_bank_update_write((void *)data, (uint16_t)len, NULL);
 
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    if (ret < 0 || (ret != 0 && ret != (int)len)) {
+#else
     if (ret != 0) {
+#endif
         printf("[JIELI_OTA] write failed ret=%d len=%u\n", ret, (unsigned)len);
         return OPRT_COM_ERROR;
     }
@@ -384,9 +398,46 @@ OPERATE_RET tkl_ota_data_process(TUYA_OTA_DATA_T *pack, uint32_t *remain_len)
             if (s_ota_payload_len == 0u) {
                 (void)jieli_ota_parse_payload(s_ota_head_buf, s_ota_head_len);
             }
+#if defined(JIELI_SELECTED_CHIP_WL83)
+            if (s_ota_payload_off >= 2u * JIELI_JL_HEAD_SIZE && s_ota_payload_off <= s_ota_head_len &&
+                s_ota_head_len + JIELI_JL_HEAD_SIZE <= sizeof(s_ota_head_buf)) {
+                /* WL83 dual_bank_update_write() returns -3 if cbuf has <256 bytes,
+                 * and consumes update_data+app_core as the outer manifest before
+                 * expecting a section header at payload_off. Replay the 32-byte
+                 * app_core header inline so the whole head goes in one >=256B call. */
+                uint32_t tail_len = s_ota_head_len - s_ota_payload_off;
+                uint32_t total = s_ota_head_len + JIELI_JL_HEAD_SIZE;
+                uint8_t *payload = &s_ota_head_buf[s_ota_payload_off + JIELI_JL_HEAD_SIZE];
+                int hdr_ret;
+
+                if (tail_len > 0u) {
+                    memmove(payload, &s_ota_head_buf[s_ota_payload_off], tail_len);
+                }
+                memcpy(&s_ota_head_buf[s_ota_payload_off],
+                       &s_ota_head_buf[s_ota_payload_off - JIELI_JL_HEAD_SIZE], JIELI_JL_HEAD_SIZE);
+                hdr_ret = (int)dual_bank_update_write((void *)s_ota_head_buf, (uint16_t)total, NULL);
+                if (hdr_ret < 0 || (hdr_ret != 0 && hdr_ret != (int)total)) {
+                    printf("[JIELI_OTA] head write failed ret=%d len=%u\n", hdr_ret, (unsigned)total);
+                    return OPRT_COM_ERROR;
+                }
+                s_ota_written += s_ota_head_len;
+                s_ota_stream_pos += s_ota_head_len;
+                if (tail_len > 0u && s_ota_payload_len != 0u) {
+                    uint32_t n = (tail_len > s_ota_payload_len) ? s_ota_payload_len : tail_len;
+                    s_ota_crc = jieli_ota_crc16(s_ota_crc, payload, n);
+                    if (!s_ota_probe_set && n >= sizeof(s_ota_probe)) {
+                        memcpy(s_ota_probe, payload, sizeof(s_ota_probe));
+                        s_ota_probe_set = 1u;
+                    }
+                }
+            } else if (jieli_ota_write(s_ota_head_buf, s_ota_head_len) != OPRT_OK) {
+                return OPRT_COM_ERROR;
+            }
+#else
             if (jieli_ota_write(s_ota_head_buf, s_ota_head_len) != OPRT_OK) {
                 return OPRT_COM_ERROR;
             }
+#endif
             continue;
         }
 
@@ -455,7 +506,7 @@ OPERATE_RET tkl_ota_end_notify(BOOL_T reset)
         int match = 0;
 
         tkl_system_sleep(200u);
-#if defined(CONFIG_DOUBLE_BANK_ENABLE) && !defined(JIELI_SELECTED_CHIP_WL83)
+#if defined(CONFIG_DOUBLE_BANK_ENABLE)
         {
             /* One direct read of the update area, bypassing the engine, to show
              * that the bank really starts with the payload. */
