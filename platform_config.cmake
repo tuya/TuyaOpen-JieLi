@@ -71,6 +71,7 @@ list(APPEND PLATFORM_PUBINC
     "${JIELI_ADAPTER_PATH}/include/gpio"
     "${JIELI_ADAPTER_PATH}/include/pinmux"
     "${JIELI_ADAPTER_PATH}/include/timer"
+    "${JIELI_ADAPTER_PATH}/include/watchdog"
     "${JIELI_ADAPTER_PATH}/include/flash"
     "${JIELI_ADAPTER_PATH}/include/system"
     "${JIELI_ADAPTER_PATH}/include/network"

@@ -37,6 +37,7 @@ PORTED_HEADERS = (
     "spi/tkl_spi.h",
     "system/tkl_fs.h",
     "timer/tkl_timer.h",
+    "watchdog/tkl_watchdog.h",
     "vad/tkl_vad.h",
     "security/tkl_hash.h",
     "security/tkl_symmetry.h",

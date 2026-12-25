@@ -351,12 +351,29 @@ OPERATE_RET tkl_spi_init(TUYA_SPI_NUM_E port, const TUYA_SPI_BASE_CFG_T *cfg){
         /* The vendor transfers are byte counts; there is no 16-bit frame. */
         return OPRT_NOT_SUPPORTED;
     }
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    {
+        uint32_t attr;
+        switch (cfg->mode) {
+        case TUYA_SPI_MODE0: attr = SPI_SCLK_L_UPL_SMPH; break;
+        case TUYA_SPI_MODE1: attr = SPI_SCLK_L_UPH_SMPL; break;
+        case TUYA_SPI_MODE2: attr = SPI_SCLK_H_UPH_SMPL; break;
+        case TUYA_SPI_MODE3: attr = SPI_SCLK_H_UPL_SMPH; break;
+        default: return OPRT_INVALID_PARM;
+        }
+        if (s_spi_handles[port] != NULL && s_spi_pd[port]->attr != attr) {
+            return OPRT_NOT_SUPPORTED;
+        }
+        s_spi_pd[port]->attr = attr;
+    }
+#else
     if (cfg->mode != TUYA_SPI_MODE0) {
         /* CPOL/CPHA live in the const platform data and no ioctl changes them
          * at runtime. SPI_SCLK_L_UPL_SMPH is clock-idle-low, sample on the
          * first edge, which is mode 0. */
         return OPRT_NOT_SUPPORTED;
     }
+#endif
 #if defined(JIELI_SELECTED_CHIP_WL82)
     if (cfg->freq_hz != JIELI_WL82_SPI1_BAUDRATE) {
         /* WL82 has no baud-rate ioctl: the rate is fixed in the staged

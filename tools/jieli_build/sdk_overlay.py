@@ -575,7 +575,6 @@ def peripheral_pin_digest(config_values: Optional[Mapping[str, str]]) -> str:
         "CONFIG_JIELI_BOARD_PWM2_L_PIN",
         "CONFIG_JIELI_BOARD_PWM3_H_PIN",
         "CONFIG_JIELI_BOARD_PWM3_L_PIN",
-        "CONFIG_JIELI_BOARD_PWM0_PIN",
         "CONFIG_JIELI_BOARD_IIC0_SCL_PIN",
         "CONFIG_JIELI_BOARD_IIC0_SDA_PIN",
         "CONFIG_JIELI_BOARD_IIC1_SCL_PIN",
@@ -965,6 +964,7 @@ def create_staging_tree(
         source_overlay_root / "cpu" / chip.cpu / "tools" / "isd_config_rule.c",
         platform_root / "tuyaos" / "tuyaos_adapter" / "src" / "driver" / "tkl_flash.c",
         facts,
+        config_values=config_values,
     )
     configure_usb_download_board(
         board_file, "TCFG_USB_DEVICE" if chip.name == "wl83" else "0x03",

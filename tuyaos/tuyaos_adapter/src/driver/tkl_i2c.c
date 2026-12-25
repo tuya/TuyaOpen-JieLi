@@ -39,6 +39,12 @@
 #ifndef TUYA_BOARD_IIC2_SDA_PIN
 #define TUYA_BOARD_IIC2_SDA_PIN IO_PORTA_03
 #endif
+#ifndef TUYA_BOARD_IIC3_SCL_PIN
+#define TUYA_BOARD_IIC3_SCL_PIN (-1)
+#endif
+#ifndef TUYA_BOARD_IIC3_SDA_PIN
+#define TUYA_BOARD_IIC3_SDA_PIN (-1)
+#endif
 
 HW_IIC1_PLATFORM_DATA_BEGIN(s_iic1_pd)
     .role = IIC_ROLE_MASTER,
@@ -75,16 +81,36 @@ HW_IIC0_PLATFORM_DATA_BEGIN(s_iic0_pd)
 HW_IIC0_PLATFORM_DATA_END()
 REGISTER_DEVICE(iic0_node) = { "iic0", &iic_dev_ops, (void *)&s_iic0_pd };
 
-/* Software IIC (SDK iic2) owns its pins directly, so no pinmux is applied for
- * this port. PA2/PA3 keep it clear of IIC0 (PA4/PA5) and IIC1 (PA6/PA7). */
-SW_IIC_PLATFORM_DATA_BEGIN(s_iic2_pd)
+/* IIC2 is WL83's third hardware IIC controller; its pins can also be
+ * reassigned at run time via tkl_io_pinmux_config(pin, TUYA_IIC2_SCL/SDA). */
+HW_IIC2_PLATFORM_DATA_BEGIN(s_iic2_pd)
+    .role = IIC_ROLE_MASTER,
+    .hd_level = GPIO_DRIVE_STRENGTH_2p5mA,
     .clk_pin = TUYA_BOARD_IIC2_SCL_PIN,
     .dat_pin = TUYA_BOARD_IIC2_SDA_PIN,
+    .io_filter = IIC_FILTER_CLOSE,
+    .internal_pull_up_enable = 1,
+    .fast_resp = 0,
+    .slave_addr = 0,
+    .adv_enable = 0,
+    .ie_enable = 0,
+    .stretch_disable = 0,
+    .baudrate = 100000,
+    .timeout_cnt = 40,
+    .reg = NULL,
+HW_IIC2_PLATFORM_DATA_END()
+REGISTER_DEVICE(iic2_node) = { "iic2", &iic_dev_ops, (void *)&s_iic2_pd };
+
+/* Software IIC (SDK iic3) owns its pins directly, so no pinmux is applied for
+ * this port. */
+SW_IIC_PLATFORM_DATA_BEGIN(s_iic3_pd)
+    .clk_pin = TUYA_BOARD_IIC3_SCL_PIN,
+    .dat_pin = TUYA_BOARD_IIC3_SDA_PIN,
     .sw_iic_delay = 80,
     .sw_iic_byte_gap_time = 300,
     .hd_level = GPIO_DRIVE_STRENGTH_2p5mA,
 SW_IIC_PLATFORM_DATA_END()
-REGISTER_DEVICE(iic2_node) = { "iic2", &iic_dev_ops, (void *)&s_iic2_pd };
+REGISTER_DEVICE(iic3_node) = { "iic3", &iic_dev_ops, (void *)&s_iic3_pd };
 #endif
 
 #if defined(JIELI_SELECTED_CHIP_WL82)
@@ -185,7 +211,11 @@ REGISTER_DEVICE(iic0_node) = {"iic0", &iic_dev_ops, (void *)&s_iic0_pd};
  * ioctl names and lock semantics, mapped below. This path supports 7-bit
  * addresses; slave mode, IRQ completion and register-width control are not
  * exposed by these device APIs. */
+#if defined(JIELI_SELECTED_CHIP_WL83)
+#define TKL_I2C_PORT_MAX 4
+#else
 #define TKL_I2C_PORT_MAX 3
+#endif
 
 static void *s_i2c_handles[TKL_I2C_PORT_MAX];
 static uint32_t s_i2c_speed_hz[TKL_I2C_PORT_MAX];
@@ -231,12 +261,15 @@ static const char *jieli_i2c_device_name(TUYA_I2C_NUM_E port)
         return "iic0";
     }
 #if defined(JIELI_SELECTED_CHIP_WL83)
-    /* wl83 registers iic0..iic2 in its board profile. */
+    /* wl83 registers iic0..iic2 as hardware IIC and iic3 as software IIC. */
     if (port == TUYA_I2C_NUM_1) {
         return "iic1";
     }
     if (port == TUYA_I2C_NUM_2) {
         return "iic2";
+    }
+    if (port == TUYA_I2C_NUM_3) {
+        return "iic3";
     }
 #else
     /* AC79_DevKitBoard's board file registers iic0 and iic1 only: "iic0" is a
@@ -304,7 +337,7 @@ static int jieli_i2c_valid(TUYA_I2C_NUM_E port)
 static int jieli_i2c_is_software(TUYA_I2C_NUM_E port)
 {
 #if defined(JIELI_SELECTED_CHIP_WL83)
-    return port == TUYA_I2C_NUM_2;
+    return port == TUYA_I2C_NUM_3;
 #else
 #if JIELI_IIC1_IS_SOFTWARE
     /* iic1 is registered as the software IIC (its pins are outside what the
@@ -350,7 +383,14 @@ OPERATE_RET tkl_i2c_init(TUYA_I2C_NUM_E port, const TUYA_IIC_BASE_CFG_T *cfg)
         return OPRT_INVALID_PARM;
     }
     name = jieli_i2c_device_name(port);
-    if (name == NULL) return OPRT_NOT_SUPPORTED;
+    if (name == NULL) {
+        return OPRT_NOT_SUPPORTED;
+    }
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    if (port == TUYA_I2C_NUM_3 && (TUYA_BOARD_IIC3_SCL_PIN < 0 || TUYA_BOARD_IIC3_SDA_PIN < 0)) {
+        return OPRT_NOT_SUPPORTED;
+    }
+#endif
     if (cfg->role != TUYA_IIC_MODE_MASTER) {
         return OPRT_NOT_SUPPORTED;
     }

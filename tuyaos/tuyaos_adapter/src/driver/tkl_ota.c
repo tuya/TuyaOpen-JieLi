@@ -25,10 +25,19 @@
 #define JIELI_OTA_FINISH_TIMEOUT_MS 20000u
 
 /* Advertised ceiling for a cloud image: one bank, as laid out by the vendor
- * downloader. Measured on the AC79 devkit (8 MiB flash, TuyaOpen span at
- * 0x700000): banks are 0x37C000 each, so that is the largest image the engine
- * can take. Re-read it from the flasher's FLASH INFO after moving the span. */
+ * downloader. Derived from CONFIG_JIELI_TUYAOPEN_BASE minus the 32 KiB VM area
+ * split across two equal banks (e.g. 0x700000 -> 0x37C000 per bank). */
+#if defined(CONFIG_JIELI_TUYAOPEN_BASE)
+#define JIELI_OTA_SPAN_BASE CONFIG_JIELI_TUYAOPEN_BASE
+#else
+#define JIELI_OTA_SPAN_BASE 0x00700000u
+#endif
+#define JIELI_OTA_VM_RESERVE 0x8000u
+#if (JIELI_OTA_SPAN_BASE > JIELI_OTA_VM_RESERVE)
+#define JIELI_OTA_IMAGE_MAX ((uint32_t)(((JIELI_OTA_SPAN_BASE) - JIELI_OTA_VM_RESERVE) / 2u))
+#else
 #define JIELI_OTA_IMAGE_MAX (0x37C000u)
+#endif
 
 /* The update bank does not necessarily start on a 4 KiB boundary: bank A begins
  * right after the boot area at 0x20020. The vendor engine programs whole

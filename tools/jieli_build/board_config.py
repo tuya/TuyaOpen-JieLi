@@ -660,19 +660,46 @@ def _c_hex_literal(content: str, name: str, source: Path) -> int:
     return resolve(name)
 
 
-def tuya_flash_reserved_area(tkl_flash_c: Path) -> tuple[int, int]:
+def _config_int(config_values, key: str) -> int | None:
+    if not config_values:
+        return None
+    for candidate in (f"CONFIG_{key}", key):
+        raw = config_values.get(candidate)
+        if raw is None or raw == "":
+            continue
+        if isinstance(raw, bool):
+            continue
+        if isinstance(raw, int):
+            return raw
+        if isinstance(raw, str):
+            text = raw.strip().strip('"')
+            try:
+                return int(text, 0)
+            except ValueError as exc:
+                raise BuildError(f"Expected integer/hex value for {candidate}, found: {raw}") from exc
+    return None
+
+
+def tuya_flash_reserved_area(tkl_flash_c: Path, config_values=None) -> tuple[int, int]:
     """Return the (start, length) span of the TuyaOpen flash partitions."""
     if not tkl_flash_c.is_file():
         raise BuildError(f"TuyaOpen flash map not found: {tkl_flash_c}")
 
     content = tkl_flash_c.read_text(encoding="utf-8")
+    base = _config_int(config_values, "JIELI_TUYAOPEN_BASE")
+    if base is None:
+        base = _c_hex_literal(content, "JIELI_TUYAOPEN_BASE", tkl_flash_c)
+
+    cursor = base
     spans = []
     for partition in _TUYA_FLASH_PARTITIONS:
-        start = _c_hex_literal(content, f"JIELI_{partition}_START", tkl_flash_c)
-        size = _c_hex_literal(content, f"JIELI_{partition}_SIZE", tkl_flash_c)
+        size = _config_int(config_values, f"JIELI_{partition}_SIZE")
+        if size is None:
+            size = _c_hex_literal(content, f"JIELI_{partition}_SIZE", tkl_flash_c)
         if size == 0:
             raise BuildError(f"Zero-sized TuyaOpen flash partition: JIELI_{partition}_SIZE")
-        spans.append((start, start + size))
+        spans.append((cursor, cursor + size))
+        cursor += size
 
     start = min(span[0] for span in spans)
     end = max(span[1] for span in spans)
@@ -682,18 +709,19 @@ def tuya_flash_reserved_area(tkl_flash_c: Path) -> tuple[int, int]:
 
 
 def configure_flash_reserved_area(
-    rule_file: Path, tkl_flash_c: Path, facts: BoardFacts
+    rule_file: Path, tkl_flash_c: Path, facts: BoardFacts, config_values=None
 ) -> None:
     """Reserve the TuyaOpen partition span in the vendor flash map.
 
     ``_OPT=1`` tells the downloader not to touch the area, so the KV
-    credentials and the UF/RCD partitions survive a USB download. The address
-    is read from tkl_flash.c, the map the runtime actually uses.
+    credentials and the UF/RCD partitions survive a USB download. Values come
+    from Kconfig (CONFIG_JIELI_TUYAOPEN_BASE / CONFIG_JIELI_*_SIZE) with
+    tkl_flash.c defaults as fallback.
     """
     if not rule_file.is_file():
         raise BuildError(f"Vendor flash rule not found: {rule_file}")
 
-    start, length = tuya_flash_reserved_area(tkl_flash_c)
+    start, length = tuya_flash_reserved_area(tkl_flash_c, config_values=config_values)
     flash_size = facts.memory.flash_mib * 1024 * 1024
     if start + length > flash_size:
         raise BuildError(
@@ -755,7 +783,6 @@ def configure_peripheral_header(board_file: Path, config_values) -> Path:
         ("CONFIG_JIELI_BOARD_PWM2_L_PIN", "TUYA_BOARD_PWM2_L_PIN"),
         ("CONFIG_JIELI_BOARD_PWM3_H_PIN", "TUYA_BOARD_PWM3_H_PIN"),
         ("CONFIG_JIELI_BOARD_PWM3_L_PIN", "TUYA_BOARD_PWM3_L_PIN"),
-        ("CONFIG_JIELI_BOARD_PWM0_PIN", "TUYA_BOARD_PWM0_PIN"),
         ("CONFIG_JIELI_BOARD_IIC0_SCL_PIN", "TUYA_BOARD_IIC0_SCL_PIN"),
         ("CONFIG_JIELI_BOARD_IIC0_SDA_PIN", "TUYA_BOARD_IIC0_SDA_PIN"),
         ("CONFIG_JIELI_BOARD_IIC1_SCL_PIN", "TUYA_BOARD_IIC1_SCL_PIN"),

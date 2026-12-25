@@ -11,7 +11,11 @@
 #include "jieli_pinmux_internal.h"
 #include "system/os/pthread.h"
 
+#if defined(JIELI_SELECTED_CHIP_WL83)
+#define TKL_UART_PORT_MAX 4
+#else
 #define TKL_UART_PORT_MAX 2
+#endif
 
 /* The SDK receives into a registered circular buffer. Its uart_test.c uses a
  * 1 KiB, 32-byte-aligned buffer; opening without one leaves RX without storage.
@@ -118,8 +122,63 @@ static struct uart_platform_data s_uart2_pd = {
     .idle_sys_clk_cnt = 500000,
     .parity = UART_PARITY_DISABLE,
 };
-
 REGISTER_DEVICE(uart2_node) = {"uart2", &uart_dev_ops, &s_uart2_pd};
+
+static struct uart_platform_data s_uart3_pd = {
+    .irq = IRQ_UART3_IDX,
+    .flow_ctl_enable = 0,
+    .rts_hw_enable = 0,
+    .rts_idle_level = 0,
+    .cts_idle_level = 0,
+    .rx_thresh = 80,
+    .disable_tx_irq = 0,
+    .disable_rx_irq = 0,
+    .disable_ot_irq = 0,
+    .tx_pin_hd_level = GPIO_DRIVE_STRENGTH_8p0mA,
+    .tx_pin = -1,
+    .rx_pin = -1,
+    .rts_pin = -1,
+    .cts_pin = -1,
+    .flags = 0,
+    .baudrate = 1000000,
+    .max_continue_recv_cnt = 1024,
+    .idle_sys_clk_cnt = 500000,
+    .parity = UART_PARITY_DISABLE,
+};
+REGISTER_DEVICE(uart3_node) = {"uart3", &uart_dev_ops, &s_uart3_pd};
+
+static struct uart_platform_data s_uart4_pd = {
+    .irq = IRQ_UART4_IDX,
+    .flow_ctl_enable = 0,
+    .rts_hw_enable = 0,
+    .rts_idle_level = 0,
+    .cts_idle_level = 0,
+    .rx_thresh = 80,
+    .disable_tx_irq = 0,
+    .disable_rx_irq = 0,
+    .disable_ot_irq = 0,
+    .tx_pin_hd_level = GPIO_DRIVE_STRENGTH_8p0mA,
+    .tx_pin = -1,
+    .rx_pin = -1,
+    .rts_pin = -1,
+    .cts_pin = -1,
+    .flags = 0,
+    .baudrate = 1000000,
+    .max_continue_recv_cnt = 1024,
+    .idle_sys_clk_cnt = 500000,
+    .parity = UART_PARITY_DISABLE,
+};
+REGISTER_DEVICE(uart4_node) = {"uart4", &uart_dev_ops, &s_uart4_pd};
+
+static struct uart_platform_data *jieli_wl83_uart_pd(TUYA_UART_NUM_E port_id)
+{
+    switch (port_id) {
+    case TUYA_UART_NUM_1: return &s_uart2_pd;
+    case TUYA_UART_NUM_2: return &s_uart3_pd;
+    case TUYA_UART_NUM_3: return &s_uart4_pd;
+    default:              return NULL;
+    }
+}
 
 /* ISR only posts a semaphore: dev_read() takes a mutex and is unsafe in IRQ
  * context. Separate trampolines identify the port; RX and OT cover bursts and
@@ -141,10 +200,18 @@ static void jieli_uart_irq_dispatch(uint8_t port_id, uart_irq_event_t event)
 
 static void jieli_uart_irq_event_cb_0(uart_irq_event_t event) { jieli_uart_irq_dispatch(0u, event); }
 static void jieli_uart_irq_event_cb_1(uart_irq_event_t event) { jieli_uart_irq_dispatch(1u, event); }
+#if defined(JIELI_SELECTED_CHIP_WL83)
+static void jieli_uart_irq_event_cb_2(uart_irq_event_t event) { jieli_uart_irq_dispatch(2u, event); }
+static void jieli_uart_irq_event_cb_3(uart_irq_event_t event) { jieli_uart_irq_dispatch(3u, event); }
+#endif
 
 static void (*const s_uart_irq_event_cb[TKL_UART_PORT_MAX])(uart_irq_event_t) = {
     jieli_uart_irq_event_cb_0,
     jieli_uart_irq_event_cb_1,
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    jieli_uart_irq_event_cb_2,
+    jieli_uart_irq_event_cb_3,
+#endif
 };
 
 /* Runs the TAL receive callback in task context. TAL's callback drains the port
@@ -236,6 +303,14 @@ static const char *jieli_uart_device_name(TUYA_UART_NUM_E port_id)
 #if defined(JIELI_SELECTED_CHIP_WL83) || defined(TUYA_BOARD_UART1_ENABLE)
     if (port_id == 1u) {
         return "uart2";
+    }
+#endif
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    if (port_id == 2u) {
+        return "uart3";
+    }
+    if (port_id == 3u) {
+        return "uart4";
     }
 #endif
     return NULL;
@@ -333,14 +408,34 @@ OPERATE_RET tkl_uart_init(TUYA_UART_NUM_E port_id, TUYA_UART_BASE_CFG_T *cfg)
     if (port_id >= TUYA_UART_NUM_MAX || port_id >= TKL_UART_PORT_MAX || cfg == NULL) {
         return OPRT_INVALID_PARM;
     }
-    /* The registered JieLi UART device API only exposes baud-rate control;
-     * framing and hardware flow control are fixed by the SDK. Do not report a
-     * successful init for settings the backend cannot apply. */
     if (cfg->baudrate == 0u || cfg->databits != TUYA_UART_DATA_LEN_8BIT ||
-        cfg->stopbits != TUYA_UART_STOP_LEN_1BIT ||
-        cfg->parity != TUYA_UART_PARITY_TYPE_NONE || cfg->flowctrl != TUYA_UART_FLOWCTRL_NONE) {
+        cfg->stopbits != TUYA_UART_STOP_LEN_1BIT) {
         return OPRT_NOT_SUPPORTED;
     }
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    {
+        struct uart_platform_data *pd = jieli_wl83_uart_pd(port_id);
+        if (pd == NULL) {
+            if (cfg->parity != TUYA_UART_PARITY_TYPE_NONE || cfg->flowctrl != TUYA_UART_FLOWCTRL_NONE) {
+                return OPRT_NOT_SUPPORTED;
+            }
+        } else {
+            if (cfg->parity != TUYA_UART_PARITY_TYPE_NONE &&
+                cfg->parity != TUYA_UART_PARITY_TYPE_ODD &&
+                cfg->parity != TUYA_UART_PARITY_TYPE_EVEN) {
+                return OPRT_NOT_SUPPORTED;
+            }
+            if (cfg->flowctrl != TUYA_UART_FLOWCTRL_NONE &&
+                !(cfg->flowctrl == TUYA_UART_FLOWCTRL_RTSCTS && pd->rts_pin >= 0 && pd->cts_pin >= 0)) {
+                return OPRT_NOT_SUPPORTED;
+            }
+        }
+    }
+#else
+    if (cfg->parity != TUYA_UART_PARITY_TYPE_NONE || cfg->flowctrl != TUYA_UART_FLOWCTRL_NONE) {
+        return OPRT_NOT_SUPPORTED;
+    }
+#endif
     device_name = jieli_uart_device_name(port_id);
     if (device_name == NULL) {
         return OPRT_NOT_SUPPORTED;
@@ -351,6 +446,22 @@ OPERATE_RET tkl_uart_init(TUYA_UART_NUM_E port_id, TUYA_UART_BASE_CFG_T *cfg)
         return OPRT_COM_ERROR;
     }
     if (s_uart_handles[port_id] != NULL) {
+#if defined(JIELI_SELECTED_CHIP_WL83)
+        struct uart_platform_data *pd = jieli_wl83_uart_pd(port_id);
+        if (pd != NULL) {
+            uint8_t want_parity = UART_PARITY_DISABLE;
+            uint8_t want_flow = (cfg->flowctrl == TUYA_UART_FLOWCTRL_RTSCTS) ? 1u : 0u;
+            if (cfg->parity == TUYA_UART_PARITY_TYPE_ODD) {
+                want_parity = UART_PARITY_ODD;
+            } else if (cfg->parity == TUYA_UART_PARITY_TYPE_EVEN) {
+                want_parity = UART_PARITY_EVEN;
+            }
+            if (pd->parity != want_parity || pd->flow_ctl_enable != want_flow) {
+                jieli_uart_unlock((uint8_t)port_id);
+                return OPRT_NOT_SUPPORTED;
+            }
+        }
+#endif
         /* Re-init applies the requested baud instead of claiming a changed
          * configuration succeeded while leaving the old baud in place. */
         OPERATE_RET ret = dev_ioctl(s_uart_handles[port_id],
@@ -361,6 +472,26 @@ OPERATE_RET tkl_uart_init(TUYA_UART_NUM_E port_id, TUYA_UART_BASE_CFG_T *cfg)
         return ret;
     }
 
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    {
+        struct uart_platform_data *pd = jieli_wl83_uart_pd(port_id);
+        if (pd != NULL) {
+            switch (cfg->parity) {
+            case TUYA_UART_PARITY_TYPE_NONE: pd->parity = UART_PARITY_DISABLE; break;
+            case TUYA_UART_PARITY_TYPE_ODD:  pd->parity = UART_PARITY_ODD; break;
+            case TUYA_UART_PARITY_TYPE_EVEN: pd->parity = UART_PARITY_EVEN; break;
+            default: break;
+            }
+            if (cfg->flowctrl == TUYA_UART_FLOWCTRL_RTSCTS) {
+                pd->flow_ctl_enable = 1;
+                pd->rts_hw_enable = 1;
+            } else {
+                pd->flow_ctl_enable = 0;
+                pd->rts_hw_enable = 0;
+            }
+        }
+    }
+#endif
     s_uart_handles[port_id] = dev_open(device_name, NULL);
     /* dev_open() may apply board defaults. Replay a saved TKL selection after
      * open and before START on both SDK families. */
@@ -500,6 +631,14 @@ void tkl_uart_rx_irq_cb_reg(TUYA_UART_NUM_E port_id, TUYA_UART_IRQ_CB rx_cb)
      * notification stays unwired on that chip. */
     s_uart_rx_cb[port_id] = rx_cb;
     if (rx_cb == NULL || s_uart_handles[port_id] == NULL) {
+        s_uart_rx_active[port_id] = 0u;
+        if (s_uart_handles[port_id] != NULL) {
+            (void)dev_ioctl(s_uart_handles[port_id],
+                            jieli_uart_ioctl(JIELI_UART_IOCTL_SET_IRQ_EVENT_CB), 0u);
+        }
+        if (s_uart_rx_sem[port_id] != NULL) {
+            (void)tkl_semaphore_post(s_uart_rx_sem[port_id]);
+        }
         jieli_uart_unlock((uint8_t)port_id);
         return;
     }
@@ -528,6 +667,7 @@ void tkl_uart_rx_irq_cb_reg(TUYA_UART_NUM_E port_id, TUYA_UART_IRQ_CB rx_cb)
 #else
     s_uart_rx_cb[port_id] = rx_cb;
     if (rx_cb == NULL || s_uart_handles[port_id] == NULL) {
+        s_uart_rx_active[port_id] = 0u;
         jieli_uart_unlock((uint8_t)port_id);
         return;
     }

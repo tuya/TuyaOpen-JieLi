@@ -25,15 +25,35 @@
 
 #define JIELI_ADC_RAW_MAX       1023U
 #define JIELI_ADC_REF_MV        3300U
+#define JIELI_ADC_INNER_CHANNEL_COUNT 3U
+#define JIELI_ADC_PORT_COUNT    2U
 
-#if defined(CONFIG_CPU_WL83)
+#if defined(JIELI_SELECTED_CHIP_WL83)
 #define JIELI_ADC_EXTERNAL_CHANNEL_COUNT 16U /* ADC_IO_CH_PD00..ADC_IO_CH_DM */
+static const uint32_t s_inner_ch[JIELI_ADC_INNER_CHANNEL_COUNT] = {
+    ADC_PMU_CH_VBAT,
+    ADC_PMU_CH_VBG,
+    ADC_PMU_CH_VTEMP,
+};
 #else
 /* WL82's ADC0 external GPIO channels occupy AD_CH_PA07 through AD_CH_DP. */
 #define JIELI_ADC_EXTERNAL_CHANNEL_COUNT 14U
+static const uint32_t s_inner_ch[JIELI_ADC_INNER_CHANNEL_COUNT] = {
+    AD_CH_VBAT,
+    AD_CH_PMU_VBG,
+    AD_CH_VTEMP,
+};
 #endif
 
-#if !defined(CONFIG_CPU_WL83)
+#if defined(JIELI_SELECTED_CHIP_WL83)
+/* ADC_IO_CH_PD00..ADC_IO_CH_DM in channel order from asm/adc_api.h. */
+static const int16_t s_ch_pin[JIELI_ADC_EXTERNAL_CHANNEL_COUNT] = {
+    IO_PORTD_00, IO_PORTD_01, IO_PORTD_06, IO_PORTD_07,
+    IO_PORTD_08, IO_PORTD_09, IO_PORTD_10, IO_PORTE_04,
+    IO_PORTE_05, IO_PORTE_06, IO_PORTE_07, IO_PORTE_08,
+    IO_PORTE_09, IO_PORTC_13, -1,          -1,
+};
+#else
 /* AD_CH_PA07..AD_CH_PH03 in channel order, then the two USB pins (DM/DP) which
  * have no GPIO pad to reconfigure. Kept in the vendor's own pin names so the
  * table can be checked against asm/adc_api.h line by line. */
@@ -42,20 +62,15 @@ static const int16_t s_ch_pin[JIELI_ADC_EXTERNAL_CHANNEL_COUNT] = {
     IO_PORTB_07, IO_PORTC_00, IO_PORTC_01, IO_PORTC_09, IO_PORTC_10,
     IO_PORTH_00, IO_PORTH_03, -1,            -1,
 };
+#endif
 
 /* Put the pad into the analogue function and drop the internal pulls.
  *
- * The vendor key driver does exactly this (gpio_set_die(pin, 0), input
+ * The vendor key/adc drivers do this (gpio_set_die(pin, 0), input
  * direction, both pulls off when the board supplies the divider's pull-up
- * externally, which the AC79 devkit does). Without it the ADC samples through
- * the digital gate with the internal pull-up in parallel: a key press only
- * moved the reading from 1023 to ~991..1015 instead of the ladder's ~892, i.e.
- * outside the button window, so the TDL debounce discarded every press and the
- * key did nothing. Measured after the fix: idle 1023, press 892 (held samples
- * every 10 ms), matching the vendor ADKEY table's ADC_07 value.
- *
- * Order matters: this runs *after* adc_add_sample_ch(), as the vendor's own
- * key driver does, because adding the channel is what re-enters the pad setup.
+ * externally). Without it the ADC samples through the digital gate with the
+ * internal pull-up in parallel: a key press only moved the reading from 1023
+ * to ~991..1015 instead of the ladder's ~892, i.e. outside the button window.
  */
 static void jieli_adc_pin_analog(uint8_t channel)
 {
@@ -73,12 +88,12 @@ static void jieli_adc_pin_analog(uint8_t channel)
     (void)gpio_set_pull_down((u32)pin, 0);
     (void)gpio_set_pull_up((u32)pin, 0);
 }
-#endif
 
-static uint16_t s_active_channel_mask;
-/* How many tkl_adc_init() calls are outstanding on the single supported port.
+static uint16_t s_port_mask[JIELI_ADC_PORT_COUNT];
+static TUYA_ADC_TYPE_E s_port_type[JIELI_ADC_PORT_COUNT];
+/* How many tkl_adc_init() calls are outstanding on each logical port.
  * See tkl_adc_deinit() for why the mask cannot simply be cleared. */
-static uint8_t s_active_users;
+static uint8_t s_port_users[JIELI_ADC_PORT_COUNT];
 static pthread_mutex_t s_adc_mutex;
 static volatile int s_adc_mutex_state;
 
@@ -121,14 +136,17 @@ static uint8_t jieli_adc_channel_count(uint16_t mask)
     return count;
 }
 
-static uint16_t jieli_adc_supported_mask(void)
+static uint16_t jieli_adc_supported_mask(TUYA_ADC_TYPE_E type)
 {
-    return (uint16_t)((1UL << JIELI_ADC_EXTERNAL_CHANNEL_COUNT) - 1UL);
+    uint8_t count = (type == TUYA_ADC_INNER_SAMPLE_VOL)
+                        ? JIELI_ADC_INNER_CHANNEL_COUNT
+                        : JIELI_ADC_EXTERNAL_CHANNEL_COUNT;
+    return (uint16_t)((1UL << count) - 1UL);
 }
 
 static OPERATE_RET jieli_adc_validate_port(TUYA_ADC_NUM_E port_num)
 {
-    return (port_num == TUYA_ADC_NUM_0) ? OPRT_OK : OPRT_NOT_SUPPORTED;
+    return (port_num == TUYA_ADC_NUM_0 || port_num == TUYA_ADC_NUM_1) ? OPRT_OK : OPRT_NOT_SUPPORTED;
 }
 
 static OPERATE_RET jieli_adc_read_raw(TUYA_ADC_NUM_E port_num, uint8_t ch_id, int32_t *data)
@@ -145,8 +163,23 @@ static OPERATE_RET jieli_adc_read_raw(TUYA_ADC_NUM_E port_num, uint8_t ch_id, in
     if (jieli_adc_lock() != OPRT_OK) {
         return OPRT_COM_ERROR;
     }
-    if (ch_id >= JIELI_ADC_EXTERNAL_CHANNEL_COUNT ||
-        (s_active_channel_mask & (uint16_t)(1U << ch_id)) == 0U) {
+    if (s_port_users[port_num] == 0U) {
+        ret = OPRT_INVALID_PARM;
+    } else if (s_port_type[port_num] == TUYA_ADC_INNER_SAMPLE_VOL) {
+        if (ch_id >= JIELI_ADC_INNER_CHANNEL_COUNT ||
+            (s_port_mask[port_num] & (uint16_t)(1U << ch_id)) == 0U) {
+            ret = OPRT_INVALID_PARM;
+        } else {
+            raw = adc_get_value(s_inner_ch[ch_id]);
+            if (raw > JIELI_ADC_RAW_MAX) {
+                ret = OPRT_COM_ERROR;
+            } else {
+                *data = (int32_t)raw;
+                ret = OPRT_OK;
+            }
+        }
+    } else if (ch_id >= JIELI_ADC_EXTERNAL_CHANNEL_COUNT ||
+               (s_port_mask[port_num] & (uint16_t)(1U << ch_id)) == 0U) {
         ret = OPRT_INVALID_PARM;
     } else {
         raw = adc_get_value(ch_id);
@@ -179,18 +212,18 @@ OPERATE_RET tkl_adc_init(TUYA_ADC_NUM_E port_num, TUYA_ADC_BASE_CFG_T *cfg)
 
     /* The TKL contract leaves the sampling mode to the platform: the shared
      * button TDD asks for TUYA_ADC_CONTINUOUS (one channel, sampled
-     * repeatedly) while other callers ask for TUYA_ADC_SCAN. Both map onto the
-     * vendor sampling queue, so accept either. TUYA_ADC_SINGLE is a one-shot
-     * conversion that this queue does not implement. */
+     * repeatedly) while other callers ask for TUYA_ADC_SCAN or
+     * TUYA_ADC_SINGLE. All three read from the vendor sampling queue. */
     if ((cfg->ch_list.data & 0xFFFF0000UL) != 0U || cfg->width != 10U ||
-        cfg->type != TUYA_ADC_EXTERNAL_SAMPLE_VOL ||
-        (cfg->mode != TUYA_ADC_SCAN && cfg->mode != TUYA_ADC_CONTINUOUS)) {
+        (cfg->type != TUYA_ADC_EXTERNAL_SAMPLE_VOL && cfg->type != TUYA_ADC_INNER_SAMPLE_VOL) ||
+        (cfg->mode != TUYA_ADC_SCAN && cfg->mode != TUYA_ADC_CONTINUOUS &&
+         cfg->mode != TUYA_ADC_SINGLE)) {
         return OPRT_NOT_SUPPORTED;
     }
 
     requested_mask = (uint16_t)cfg->ch_list.data;
     channel_count = jieli_adc_channel_count(requested_mask);
-    if (requested_mask == 0U || (requested_mask & (uint16_t)~jieli_adc_supported_mask()) != 0U ||
+    if (requested_mask == 0U || (requested_mask & (uint16_t)~jieli_adc_supported_mask(cfg->type)) != 0U ||
         channel_count == 0U || cfg->ch_nums != channel_count) {
         return OPRT_INVALID_PARM;
     }
@@ -207,29 +240,38 @@ OPERATE_RET tkl_adc_init(TUYA_ADC_NUM_E port_num, TUYA_ADC_BASE_CFG_T *cfg)
     /* Do not claim another successful client when the reference count cannot
      * represent it; otherwise 255 deinit calls could clear channels while a
      * 256th successful client is still active. */
-    if (s_active_users == 0xFFU) {
+    if (s_port_users[port_num] == 0xFFU) {
         (void)jieli_adc_unlock();
         return OPRT_EXCEED_UPPER_LIMIT;
     }
+    if (s_port_users[port_num] > 0U && s_port_type[port_num] != cfg->type) {
+        (void)jieli_adc_unlock();
+        return OPRT_NOT_SUPPORTED;
+    }
 
-    for (channel = 0; channel < JIELI_ADC_EXTERNAL_CHANNEL_COUNT; channel++) {
+    for (channel = 0; channel < (cfg->type == TUYA_ADC_INNER_SAMPLE_VOL ? JIELI_ADC_INNER_CHANNEL_COUNT : JIELI_ADC_EXTERNAL_CHANNEL_COUNT); channel++) {
         uint32_t queue_index;
+        uint32_t vendor_ch;
 
         if ((requested_mask & (uint16_t)(1U << channel)) == 0U) {
             continue;
         }
 
+        vendor_ch = (cfg->type == TUYA_ADC_INNER_SAMPLE_VOL) ? s_inner_ch[channel] : channel;
+#if defined(JIELI_SELECTED_CHIP_WL83)
+        if (cfg->type == TUYA_ADC_EXTERNAL_SAMPLE_VOL) {
+            jieli_adc_pin_analog(channel);
+        }
+#endif
         /* adc_init() belongs to board startup; reinitializing it clears this shared queue.
          *
-         * The pad is set up *after* the channel is added: the vendor's own key
-         * driver does it in that order (adc_add_sample_ch(), then gpio_set_die
-         * and the pulls), because adding the channel is what switches the pad
-         * into the sampling path. Configuring it first let the add step put
-         * the internal pull-up back, which lifted a key press from the
-         * ladder's ~892 counts to ~1015 - outside the button window. */
-        queue_index = adc_add_sample_ch(channel);
-#if !defined(CONFIG_CPU_WL83)
-        jieli_adc_pin_analog(channel);
+         * On WL82 the pad is set up *after* the channel is added, matching the
+         * vendor key driver; on WL83 adc_test.c configures the pad before adding. */
+        queue_index = adc_add_sample_ch(vendor_ch);
+#if !defined(JIELI_SELECTED_CHIP_WL83)
+        if (cfg->type == TUYA_ADC_EXTERNAL_SAMPLE_VOL) {
+            jieli_adc_pin_analog(channel);
+        }
 #endif
         if (queue_index >= ADC_MAX_CH) {
             (void)jieli_adc_unlock();
@@ -237,8 +279,9 @@ OPERATE_RET tkl_adc_init(TUYA_ADC_NUM_E port_num, TUYA_ADC_BASE_CFG_T *cfg)
         }
     }
 
-    s_active_channel_mask |= requested_mask;
-    s_active_users++;
+    s_port_type[port_num] = cfg->type;
+    s_port_mask[port_num] |= requested_mask;
+    s_port_users[port_num]++;
     return jieli_adc_unlock();
 }
 
@@ -263,11 +306,12 @@ OPERATE_RET tkl_adc_deinit(TUYA_ADC_NUM_E port_num)
      *
      * So the mask is reference-counted: it is released only when the last
      * active user of this port deinitialises. */
-    if (s_active_users > 0U) {
-        s_active_users--;
+    if (s_port_users[port_num] > 0U) {
+        s_port_users[port_num]--;
     }
-    if (s_active_users == 0U) {
-        s_active_channel_mask = 0U;
+    if (s_port_users[port_num] == 0U) {
+        s_port_mask[port_num] = 0U;
+        s_port_type[port_num] = TUYA_ADC_EXTERNAL_SAMPLE_VOL;
     }
     return jieli_adc_unlock();
 }
@@ -302,25 +346,40 @@ static OPERATE_RET jieli_adc_read_list(TUYA_ADC_NUM_E port_num, int32_t *buff, u
     if (jieli_adc_lock() != OPRT_OK) {
         return OPRT_COM_ERROR;
     }
-    if (s_active_channel_mask == 0U || len > jieli_adc_channel_count(s_active_channel_mask)) {
-        ret = OPRT_INVALID_PARM;
-    } else {
-        ret = OPRT_OK;
-    }
+    {
+        uint16_t active_mask = s_port_mask[port_num];
+        TUYA_ADC_TYPE_E port_type = s_port_type[port_num];
+        uint8_t max_ch = (port_type == TUYA_ADC_INNER_SAMPLE_VOL)
+                             ? JIELI_ADC_INNER_CHANNEL_COUNT
+                             : JIELI_ADC_EXTERNAL_CHANNEL_COUNT;
 
-    for (channel = 0; ret == OPRT_OK && channel < JIELI_ADC_EXTERNAL_CHANNEL_COUNT && read_count < len; channel++) {
-        uint32_t sample;
-
-        if ((s_active_channel_mask & (uint16_t)(1U << channel)) == 0U) {
-            continue;
+        if (s_port_users[port_num] == 0U || active_mask == 0U ||
+            len > jieli_adc_channel_count(active_mask)) {
+            ret = OPRT_INVALID_PARM;
+        } else {
+            ret = OPRT_OK;
         }
 
-        sample = voltage ? adc_get_voltage(channel) : adc_get_value(channel);
-        if (!voltage && sample > JIELI_ADC_RAW_MAX) {
-            ret = OPRT_COM_ERROR;
-            break;
+        for (channel = 0; ret == OPRT_OK && channel < max_ch && read_count < len; channel++) {
+            uint32_t sample;
+            uint32_t vendor_ch;
+
+            if ((active_mask & (uint16_t)(1U << channel)) == 0U) {
+                continue;
+            }
+
+            vendor_ch = (port_type == TUYA_ADC_INNER_SAMPLE_VOL) ? s_inner_ch[channel] : channel;
+            sample = voltage ? adc_get_voltage(vendor_ch) : adc_get_value(vendor_ch);
+            if (!voltage && sample > JIELI_ADC_RAW_MAX) {
+                ret = OPRT_COM_ERROR;
+                break;
+            }
+            if (voltage && port_type == TUYA_ADC_INNER_SAMPLE_VOL && channel == 0U) {
+                /* VBAT is sampled through a 1/4 internal divider on both WL82 and WL83. */
+                sample *= 4U;
+            }
+            buff[read_count++] = (int32_t)sample;
         }
-        buff[read_count++] = (int32_t)sample;
     }
 
     if (ret == OPRT_OK && read_count != len) {
