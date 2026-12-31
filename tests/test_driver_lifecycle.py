@@ -645,6 +645,8 @@ class Lifecycle(unittest.TestCase):
         self.addCleanup(cleanup)
         self.root = Path(tmp.name)
         for header in ("tkl_spi asm/WL82 tkl_pinmux asm/iic asm/spi system/spinlock tkl_adc asm/adc_api system/os/pthread system/tkl_system gpio tkl_uart tkl_thread uart "
+                       "tkl_sleep tkl_gpio tkl_mutex tuya_cloud_types system/os/os_api asm/power_interface "
+                       "asm/power/power_wakeup asm/power/power_api asm/power/power_manage "
                        "tuya_kconfig tkl_timer tkl_watchdog tuya_error_code tkl_ota tkl_semaphore asm/uart system/generic/printf "
                        "tkl_system asm/sfc_norflash_api device/ioctl_cmds generic/typedef ota_impl "
                        "db_updata_api dual_bank_updata_api os/os_api asm/wdt asm/power/p33/p33_sfr device tkl_pwm asm/pwm asm/gpio asm/clock asm/cpu asm/hwi system/timer").split():
@@ -660,6 +662,122 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         proc = subprocess.run([str(exe), *args], capture_output=True, timeout=15)
         self.assertEqual(proc.returncode, 0, proc.stderr+proc.stdout[-500:])
+
+    def test_sleep_sources(self):
+        for chip in (82, 83):
+            with self.subTest(chip=chip):
+                self.check(("#undef JIELI_SELECTED_CHIP_WL83\n#define JIELI_SELECTED_CHIP_WL82 1\n"
+                            if chip == 82 else "") + r"""
+typedef int BOOL_T, TUYA_GPIO_NUM_E, TUYA_GPIO_WAKE_TYPE_E, TUYA_CPU_SLEEP_MODE_E;
+typedef void *TKL_MUTEX_HANDLE;
+typedef struct { void (*pre_sleep_cb)(void), (*post_wakeup_cb)(void); } TUYA_SLEEP_CB_T;
+typedef struct { int gpio_num, level; } TUYA_WAKEUP_SOURCE_GPIO_T;
+typedef struct {
+    int source;
+    struct { TUYA_WAKEUP_SOURCE_GPIO_T gpio_param; struct { int mode; u32 ms; } timer_param; } wakeup_para;
+} TUYA_WAKEUP_SOURCE_BASE_CFG_T;
+enum { FALSE, TRUE, TUYA_WAKEUP_SOURCE_GPIO, TUYA_WAKEUP_SOURCE_TIMER, TUYA_WAKEUP_SOURCE_RTC,
+       TUYA_GPIO_WAKEUP_LOW, TUYA_GPIO_WAKEUP_HIGH, TUYA_GPIO_WAKEUP_RISE, TUYA_GPIO_WAKEUP_FALL,
+       TUYA_TIMER_MODE_ONCE, TUYA_CPU_SLEEP, TUYA_CPU_DEEP_SLEEP, TUYA_GPIO_NUM_MAX=128 };
+#define MAX_WAKEUP_PORT 2
+#define ENABLE_WAKEUP 1
+static int locked, calls, before, after;
+static u32 duration;
+int tkl_mutex_create_init(void **h) { *h=h; return 0; }
+int tkl_mutex_lock(void *h) { assert(h && !locked); locked=1; return 0; }
+int tkl_mutex_unlock(void *h) { assert(locked); locked=0; return 0; }
+void tkl_mutex_release(void *h) { assert(0); }
+void power_set_soft_poweroff(u32 ms) { assert(!locked); calls++; duration=ms; }
+#define os_time_dly(n) ((void)0)
+enum { RISING_EDGE, FALLING_EDGE, AUTO_PUPD, BLUETOOTH_RESUME, POWER_SLEEP_WAKEUP, POWER_OFF_WAKEUP, PORT_FLT_1ms };
+#ifdef JIELI_SELECTED_CHIP_WL82
+struct port_wakeup { u8 edge, attribute, iomap, low_power; };
+struct wakeup_param { struct port_wakeup *port[MAX_WAKEUP_PORT]; };
+#define power_wakeup_init(x) ((void)0)
+#define power_wakeup_index_enable(i) ((void)0)
+#define power_wakeup_index_disable(i) ((void)0)
+#define low_power_sys_unsleep_lock() ((void)0)
+#define low_power_sys_unsleep_unlock() ((void)0)
+static void (*enter_hook)(u8);
+static void (*exit_hook)(u32);
+#define low_power_get_config() 7
+void power_set_callback(u8 mode, void (*enter)(u8), void (*exit_cb)(u32), void (*off)(void)) {
+    assert(!enter_hook && mode==7 && !off);
+    enter_hook=enter;
+    exit_hook=exit_cb;
+}
+#else
+typedef struct { u32 gpio, pullup_down_enable, filter, edge; void *callback; } p33_io_wakeup_config_t;
+static int unavailable, used=-1;
+int p33_get_io_wakeup_port_used(int pin) { return used==pin ? 0 : -1; }
+void p33_io_wakeup_port_init(p33_io_wakeup_config_t *cfg) { if (!unavailable) used=cfg->gpio; }
+#define p33_io_wakeup_edge(pin,edge) ((void)0)
+#define p33_io_wakeup_enable(pin,on) ((void)0)
+#define p33_io_wakeup_port_uninit(pin) (used=-1)
+#define low_power_enable() ((void)0)
+#define low_power_disable() ((void)0)
+#define DEEPSLEEP_TARGET_REGISTER(x) struct { char *name; u8 (*enter)(void), (*exit)(void); } x
+#endif
+#include "tkl_wakeup.c"
+#include "../system/tkl_sleep.c"
+static TUYA_WAKEUP_SOURCE_BASE_CFG_T wk;
+static void pre(void) {
+    assert(!locked);
+    if (calls==2) { before++; return; }
+    assert(tkl_wakeup_source_clear(&wk)==OPRT_RESOURCE_NOT_READY);
+    assert(tkl_cpu_sleep_mode_set(TRUE,TUYA_CPU_DEEP_SLEEP)==OPRT_RESOURCE_NOT_READY);
+    before++;
+}
+static void post(void) { after++; }
+int main(void) {
+    TUYA_SLEEP_CB_T cb={0};
+    assert(tkl_cpu_sleep_callback_register(&cb)==OPRT_INVALID_PARM);
+    cb.pre_sleep_cb=pre; cb.post_wakeup_cb=post;
+    assert(!tkl_cpu_sleep_callback_register(&cb));
+    assert(!tkl_cpu_sleep_callback_register(&cb));
+    assert(tkl_cpu_sleep_mode_set(TRUE,TUYA_CPU_DEEP_SLEEP)==OPRT_INVALID_PARM);
+    wk.source=TUYA_WAKEUP_SOURCE_TIMER;
+    assert(tkl_wakeup_source_set(&wk)==OPRT_NOT_SUPPORTED);
+    wk.wakeup_para.timer_param.mode=TUYA_TIMER_MODE_ONCE;
+    assert(tkl_wakeup_source_set(&wk)==OPRT_INVALID_PARM);
+#ifdef JIELI_SELECTED_CHIP_WL83
+    wk.wakeup_para.timer_param.ms=20000001;
+    assert(tkl_wakeup_source_set(&wk)==OPRT_INVALID_PARM);
+#endif
+    wk.wakeup_para.timer_param.ms=2000;
+    assert(!tkl_wakeup_source_set(&wk));
+    assert(tkl_cpu_sleep_mode_set(TRUE,TUYA_CPU_DEEP_SLEEP)==OPRT_COM_ERROR);
+    assert(calls==1 && before==1 && duration==2000);
+    assert(!tkl_wakeup_source_clear(&wk));
+    wk.source=TUYA_WAKEUP_SOURCE_GPIO;
+    wk.wakeup_para.gpio_param=(TUYA_WAKEUP_SOURCE_GPIO_T){3,TUYA_GPIO_WAKEUP_LOW};
+#ifdef JIELI_SELECTED_CHIP_WL83
+    used=3;
+    assert(tkl_wakeup_source_set(&wk)==OPRT_RESOURCE_NOT_READY);
+    used=-1; unavailable=1;
+    assert(tkl_wakeup_source_set(&wk)==OPRT_COM_ERROR);
+    assert(tkl_cpu_sleep_mode_set(TRUE,TUYA_CPU_DEEP_SLEEP)==OPRT_INVALID_PARM);
+    unavailable=0;
+#endif
+    assert(!tkl_wakeup_source_set(&wk));
+    assert(!tkl_wakeup_source_set(&wk));
+    assert(tkl_cpu_sleep_mode_set(TRUE,TUYA_CPU_DEEP_SLEEP)==OPRT_COM_ERROR);
+    assert(calls==2 && before==2 && duration==0);
+    assert(!tkl_wakeup_source_clear(&wk));
+    assert(tkl_cpu_sleep_mode_set(TRUE,TUYA_CPU_DEEP_SLEEP)==OPRT_INVALID_PARM);
+#ifdef JIELI_SELECTED_CHIP_WL82
+    enter_hook(1);
+    enter_hook(2);
+    assert(before==3);
+    exit_hook(0);
+#else
+    jieli_tkl_sleep_target.enter();
+    assert(before==3);
+    jieli_tkl_sleep_target.exit();
+#endif
+    assert(after==1 && !locked);
+}
+""")
 
     def test_ble_disconnect_callback_length(self):
         code = (DRIVER / "tkl_bluetooth.c").read_text(encoding="utf-8")

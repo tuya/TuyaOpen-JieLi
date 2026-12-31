@@ -1,6 +1,6 @@
 #include "tkl_wifi.h"
 #include "tkl_memory.h"
-#include "tkl_mutex.h"
+#include "jieli/jieli_wakeup_internal.h"
 #include "tkl_system.h"
 #include "tkl_thread.h"
 #include "tkl_queue.h"
@@ -850,35 +850,32 @@ OPERATE_RET tkl_wifi_set_rf_calibrated(void) { return OPRT_OK; }
  * sdk/apps/common/net/wifi_conf.c. Both sets are declared here from those two
  * sources; neither signature is guessed.
  *
- * Power save is on or off; the DTIM value is not applied. TuyaOpen's dtim counts
- * DTIM beacons; the SDK's other knob is the listen interval - how many beacon
- * intervals the station tells the AP it may doze for. Those are different
- * 802.11 dimensions (the AP chooses the DTIM period, the station chooses the
- * listen interval), and no mapping between them is established by the SDK or by
- * any vendor call site. dtim <= 1 therefore selects the SDK's default policy,
- * waking for DTIM, which is exactly what it asks for.
- *
- * A larger dtim is refused with OPRT_NOT_SUPPORTED rather than swallowed. The
- * power manager's schemes ask for 1 and 10, so answering OPRT_OK to both would
- * tell it that ULP_ONLINE reached a deeper sleep than CEC_T20 when the two are
- * running the same strategy - the software state would say the knob worked
- * while the radio did the same thing. Raising the listen interval is left to a
- * change that can measure it.
+ * dtim <= 1 uses the SDK DTIM policy. Custom intervals count beacons,
+ * not multiples of the AP's DTIM period.
+ * A larger dtim (> 1) maps to the SDK's custom beacon listen interval:
+ *   WL82  wl_set_custom_listen_interval((u16)dtim) + wl_enabled_listen_custom_intervals()
+ *   WL83  wifi_psmode_enable_listen_customized_intervals() when dtim matches
+ *         config_wifi_psmode_customized_listen_interval (10); other > 1 values
+ *         are refused with OPRT_NOT_SUPPORTED rather than silently rounded.
  */
 #if defined(JIELI_SELECTED_CHIP_WL82)
 #include "asm/power_interface.h"
 
 extern void wl_enabled_listen_dtim(void);
 extern void wl_enabled_listen_each_tim(void);
+extern void wl_set_custom_listen_interval(u16 interval);
+extern void wl_enabled_listen_custom_intervals(void);
 #elif defined(JIELI_SELECTED_CHIP_WL83)
 extern void wifi_psmode_enable_listen_dtim(void);
+extern void wifi_psmode_disable_listen_dtim(void);
+extern void wifi_psmode_enable_listen_customized_intervals(void);
+extern void wifi_psmode_disable_listen_customized_intervals(void);
 extern void wl_enable_listen_each_tim(void);
+extern void wifi_psmode_disable_listen_each_tim(void);
+extern const u8 config_wifi_psmode_customized_listen_interval;
 #else
 #error "Jieli Wi-Fi power save requires a selected chip"
 #endif
-
-/* The largest dtim this adapter applies: 1 means "wake on every DTIM". */
-#define JIELI_WIFI_LP_MAX_DTIM 1
 
 static TKL_MUTEX_HANDLE s_lp_mutex = NULL;
 #if defined(JIELI_SELECTED_CHIP_WL82)
@@ -893,20 +890,19 @@ OPERATE_RET tkl_wifi_set_lp_mode(const BOOL_T enable, const uint8_t dtim)
 {
     OPERATE_RET rt;
 
-    /* Refused before any state is touched: a request this adapter cannot honour
-     * must not leave the radio in a mode the caller was told about. */
-    if (enable && dtim > JIELI_WIFI_LP_MAX_DTIM) {
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    /* Refused before any state is touched: WL83's customized listen interval is
+     * a compile-time const (default 10), so other dtim > 1 values cannot be
+     * honoured without changing wifi_conf.c. */
+    if (enable && dtim > 1 && dtim != config_wifi_psmode_customized_listen_interval) {
         return OPRT_NOT_SUPPORTED;
     }
+#endif
 
-    if (NULL == s_lp_mutex) {
-        rt = tkl_mutex_create_init(&s_lp_mutex);
-        if (OPRT_OK != rt) {
-            return rt;
-        }
+    rt = jieli_pm_lock(&s_lp_mutex);
+    if (rt != OPRT_OK) {
+        return rt;
     }
-
-    tkl_mutex_lock(s_lp_mutex);
 
 #if defined(JIELI_SELECTED_CHIP_WL82)
     if (enable) {
@@ -914,10 +910,12 @@ OPERATE_RET tkl_wifi_set_lp_mode(const BOOL_T enable, const uint8_t dtim)
             low_power_hw_unsleep_unlock();
             s_rf_awake_held = FALSE;
         }
-        /* Dozing from here on, and waking for DTIM is the policy the SDK
-         * starts from; set it explicitly so the state does not depend on what
-         * a previous caller left behind. */
-        wl_enabled_listen_dtim();
+        if (dtim > 1) {
+            wl_set_custom_listen_interval((u16)dtim);
+            wl_enabled_listen_custom_intervals();
+        } else {
+            wl_enabled_listen_dtim();
+        }
     } else {
         if (!s_rf_awake_held) {
             low_power_hw_unsleep_lock();
@@ -928,8 +926,17 @@ OPERATE_RET tkl_wifi_set_lp_mode(const BOOL_T enable, const uint8_t dtim)
     }
 #else
     if (enable) {
-        wifi_psmode_enable_listen_dtim();
+        wifi_psmode_disable_listen_each_tim();
+        if (dtim > 1) {
+            wifi_psmode_disable_listen_dtim();
+            wifi_psmode_enable_listen_customized_intervals();
+        } else {
+            wifi_psmode_disable_listen_customized_intervals();
+            wifi_psmode_enable_listen_dtim();
+        }
     } else {
+        wifi_psmode_disable_listen_dtim();
+        wifi_psmode_disable_listen_customized_intervals();
         wl_enable_listen_each_tim();
     }
 #endif

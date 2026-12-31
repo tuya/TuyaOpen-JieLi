@@ -24,17 +24,16 @@
  * tal_cpu_lp_disable()/tal_cpu_lp_enable() and the TAL wakelock bitmap above
  * this layer; duplicating it here would let the two counters drift apart.
  *
- * Deep sleep is deliberately NOT wired. TUYA_CPU_DEEP_SLEEP would mean AC792's
- * DEEP_SLEEP_EN=2 / power-off-and-reboot path, which is out of scope, so the
- * mode is refused with OPRT_NOT_SUPPORTED rather than silently degraded into an
- * ordinary sleep - a caller that asked for deep sleep must not be told it got
- * something it did not.
+ * Deep sleep (TUYA_CPU_DEEP_SLEEP) requires at least one wakeup source armed
+ * via tkl_wakeup_source_set() (GPIO or one-shot timer) and enters the vendor
+ * soft-poweroff path via power_set_soft_poweroff(), waking via chip reset.
  *
  * @copyright Copyright (c) 2021-2026 Tuya Inc. All Rights Reserved.
  */
 
 #include "tkl_sleep.h"
 
+#include "jieli/jieli_wakeup_internal.h"
 #include "tkl_mutex.h"
 #include "tuya_error_code.h"
 
@@ -44,11 +43,16 @@
 #include "asm/power_interface.h"
 #elif defined(JIELI_SELECTED_CHIP_WL83)
 #include "asm/power/power_api.h"
+#include "asm/power/power_manage.h"
 #else
 #error "Jieli CPU sleep requires a selected chip"
 #endif
 
+#define JIELI_SLEEP_CB_MAX 4
+
 static TKL_MUTEX_HANDLE s_sleep_mutex = NULL;
+static TUYA_SLEEP_CB_T  s_sleep_cbs[JIELI_SLEEP_CB_MAX];
+static uint32_t         s_sleep_cb_count = 0;
 /* Matches the hardware state left by board_power_init(): both boards call
  * power_init() with low power enabled, so the core may sleep until someone
  * says otherwise. Starting at TRUE also makes the first request for the state
@@ -56,25 +60,15 @@ static TKL_MUTEX_HANDLE s_sleep_mutex = NULL;
  * power_init() has run. */
 static BOOL_T s_sleep_allowed = TRUE;
 
-static OPERATE_RET jieli_sleep_mutex_ready(void)
-{
-    if (s_sleep_mutex != NULL) {
-        return OPRT_OK;
-    }
-    return tkl_mutex_create_init(&s_sleep_mutex);
-}
-
 /* Hold the core awake, or let it idle. Idempotent: the vendor call happens
  * only when the state actually changes. */
 static OPERATE_RET jieli_sleep_allowed_set(BOOL_T allow)
 {
-    OPERATE_RET rt = jieli_sleep_mutex_ready();
+    OPERATE_RET rt = jieli_pm_lock(&s_sleep_mutex);
 
     if (OPRT_OK != rt) {
         return rt;
     }
-
-    tkl_mutex_lock(s_sleep_mutex);
 
     if (s_sleep_allowed == allow) {
         tkl_mutex_unlock(s_sleep_mutex);
@@ -111,24 +105,119 @@ void tkl_system_delay(uint32_t num_ms)
     os_time_dly((int)((num_ms + 9u) / 10u));
 }
 
-OPERATE_RET tkl_cpu_sleep_mode_set(BOOL_T enable, TUYA_CPU_SLEEP_MODE_E mode)
+static void jieli_run_pre_sleep_cbs(void)
 {
-    if (TUYA_CPU_SLEEP != mode) {
-        return OPRT_NOT_SUPPORTED;
+    uint32_t count = __atomic_load_n(&s_sleep_cb_count, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < count; i++) {
+        if (s_sleep_cbs[i].pre_sleep_cb != NULL) {
+            s_sleep_cbs[i].pre_sleep_cb();
+        }
     }
-
-    return jieli_sleep_allowed_set(enable ? TRUE : FALSE);
 }
 
-/* Neither SDK publishes a usable pre/post sleep hook to an adapter: the WL82
- * lp_target registry and the WL83 low_power_operation callbacks are internal
- * to the sleep flow, and no supported way to attach one from here is
- * documented. Reporting OPRT_NOT_SUPPORTED keeps callers from believing a
- * callback is installed. */
+static void jieli_run_post_wakeup_cbs(void)
+{
+    uint32_t count = __atomic_load_n(&s_sleep_cb_count, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < count; i++) {
+        if (s_sleep_cbs[i].post_wakeup_cb != NULL) {
+            s_sleep_cbs[i].post_wakeup_cb();
+        }
+    }
+}
+
+#if defined(JIELI_SELECTED_CHIP_WL82)
+/* WL82 demo_hello does not install a board callback or expose the
+ * deepsleep_target iterator. The SDK calls enter in multiple steps. */
+static void jieli_deepsleep_enter(u8 step)
+{
+    if (step == 1) {
+        jieli_run_pre_sleep_cbs();
+    }
+}
+
+static void jieli_deepsleep_exit(u32 usec)
+{
+    (void)usec;
+    jieli_run_post_wakeup_cbs();
+}
+#else
+static u8 jieli_deepsleep_enter(void)
+{
+    jieli_run_pre_sleep_cbs();
+    return 0;
+}
+
+static u8 jieli_deepsleep_exit(void)
+{
+    jieli_run_post_wakeup_cbs();
+    return 0;
+}
+
+DEEPSLEEP_TARGET_REGISTER(jieli_tkl_sleep_target) = {
+    .name  = "tkl_sleep",
+    .enter = jieli_deepsleep_enter,
+    .exit  = jieli_deepsleep_exit,
+};
+#endif
+
+OPERATE_RET tkl_cpu_sleep_mode_set(BOOL_T enable, TUYA_CPU_SLEEP_MODE_E mode)
+{
+    if (TUYA_CPU_SLEEP == mode) {
+        return jieli_sleep_allowed_set(enable ? TRUE : FALSE);
+    }
+
+    if (TUYA_CPU_DEEP_SLEEP == mode) {
+        if (!enable) {
+            return OPRT_OK;
+        }
+#if defined(ENABLE_WAKEUP) && (ENABLE_WAKEUP == 1)
+        return jieli_wakeup_poweroff(jieli_run_pre_sleep_cbs);
+#else
+        return OPRT_NOT_SUPPORTED;
+#endif
+    }
+
+    return OPRT_NOT_SUPPORTED;
+}
+
 OPERATE_RET tkl_cpu_sleep_callback_register(TUYA_SLEEP_CB_T *sleep_cb)
 {
-    (void)sleep_cb;
-    return OPRT_NOT_SUPPORTED;
+    OPERATE_RET rt;
+
+    if (NULL == sleep_cb || (!sleep_cb->pre_sleep_cb && !sleep_cb->post_wakeup_cb)) {
+        return OPRT_INVALID_PARM;
+    }
+
+    rt = jieli_pm_lock(&s_sleep_mutex);
+    if (OPRT_OK != rt) {
+        return rt;
+    }
+
+    uint32_t count = __atomic_load_n(&s_sleep_cb_count, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < count; i++) {
+        if (s_sleep_cbs[i].pre_sleep_cb == sleep_cb->pre_sleep_cb &&
+            s_sleep_cbs[i].post_wakeup_cb == sleep_cb->post_wakeup_cb) {
+            tkl_mutex_unlock(s_sleep_mutex);
+            return OPRT_OK;
+        }
+    }
+
+    if (count >= JIELI_SLEEP_CB_MAX) {
+        tkl_mutex_unlock(s_sleep_mutex);
+        return OPRT_COM_ERROR;
+    }
+
+    /* Sleep hooks cannot block. Publish only complete, immutable entries. */
+    s_sleep_cbs[count] = *sleep_cb;
+    __atomic_store_n(&s_sleep_cb_count, count + 1, __ATOMIC_RELEASE);
+#if defined(JIELI_SELECTED_CHIP_WL82)
+    if (count == 0) {
+        power_set_callback(low_power_get_config(), jieli_deepsleep_enter, jieli_deepsleep_exit, NULL);
+    }
+#endif
+    tkl_mutex_unlock(s_sleep_mutex);
+
+    return OPRT_OK;
 }
 
 void tkl_cpu_allow_sleep(void)

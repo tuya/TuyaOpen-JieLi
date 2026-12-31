@@ -18,6 +18,7 @@ src/system/tkl_mutex.c
 src/system/tkl_semaphore.c
 src/system/tkl_queue.c
 src/system/tkl_sleep.c
+src/driver/tkl_wakeup.c CONFIG_ENABLE_WAKEUP
 src/driver/tkl_flash.c CONFIG_ENABLE_FLASH
 src/driver/tkl_ota.c
 src/system/tkl_assert.c
